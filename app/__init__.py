@@ -31,6 +31,7 @@ def create_app(config_name: str | None = None) -> Flask:
     # Import models so SQLAlchemy and Flask-Migrate register all tables
     with app.app_context():
         from app import models  # noqa: F401
+        db.create_all()
 
     # 2. Register Blueprints under /api
     app.register_blueprint(health_bp, url_prefix="/api")
