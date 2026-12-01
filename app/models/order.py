@@ -1,0 +1,104 @@
+from datetime import datetime, timezone
+
+from app.extensions import db
+
+
+class CartItemModel(db.Model):
+    """Server-side persisted cart line for authenticated users (PRD Rule 12)."""
+
+    __tablename__ = "cart_items"
+
+    id = db.Column(db.String(128), primary_key=True)  # e.g. usr1_prod1_var1
+    user_id = db.Column(
+        db.String(64), db.ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    product_id = db.Column(
+        db.String(64), db.ForeignKey("products.id", ondelete="CASCADE"), nullable=False
+    )
+    variation_id = db.Column(
+        db.String(64), db.ForeignKey("product_variations.id", ondelete="SET NULL"), nullable=True
+    )
+    quantity = db.Column(db.Integer, default=1, nullable=False)
+    updated_at = db.Column(
+        db.DateTime,
+        default=lambda: datetime.now(timezone.utc),
+        onupdate=lambda: datetime.now(timezone.utc),
+    )
+
+    product = db.relationship("Product")
+    variation = db.relationship("ProductVariation")
+
+
+class Order(db.Model):
+    __tablename__ = "orders"
+
+    id = db.Column(db.String(32), primary_key=True)  # e.g. SHP-90421
+    user_id = db.Column(
+        db.String(64), db.ForeignKey("users.id"), nullable=False, index=True
+    )
+    status = db.Column(db.String(32), default="Processing", nullable=False)
+    timeline_step = db.Column(db.Integer, default=1, nullable=False)
+    payment_method = db.Column(db.String(32), nullable=False)  # card | transfer | cod
+    payment_label = db.Column(db.String(80), nullable=False)
+    # Snapshot of delivery address at purchase time so later edits don't alter past receipts
+    delivery_address_snapshot = db.Column(db.JSON, nullable=False)
+    subtotal = db.Column(db.Integer, nullable=False)
+    discount = db.Column(db.Integer, default=0, nullable=False)
+    delivery_fee = db.Column(db.Integer, default=0, nullable=False)
+    total = db.Column(db.Integer, nullable=False)
+    promo_code = db.Column(db.String(32), nullable=True)
+    created_at = db.Column(
+        db.DateTime, default=lambda: datetime.now(timezone.utc), nullable=False
+    )
+
+    user = db.relationship("User", back_populates="orders")
+    items = db.relationship(
+        "OrderItem", back_populates="order", cascade="all, delete-orphan"
+    )
+
+    def to_dict(self) -> dict:
+        return {
+            "id": self.id,
+            "createdAt": self.created_at.isoformat(),
+            "status": self.status,
+            "timelineStep": self.timeline_step,
+            "paymentMethod": self.payment_method,
+            "paymentLabel": self.payment_label,
+            "deliveryAddress": self.delivery_address_snapshot,
+            "items": [item.to_dict() for item in self.items],
+            "subtotal": self.subtotal,
+            "discount": self.discount,
+            "deliveryFee": self.delivery_fee,
+            "total": self.total,
+            "promoCode": self.promo_code,
+        }
+
+
+class OrderItem(db.Model):
+    __tablename__ = "order_items"
+
+    id = db.Column(db.Integer, primary_key=True, autoincrement=True)
+    order_id = db.Column(
+        db.String(32), db.ForeignKey("orders.id", ondelete="CASCADE"), nullable=False
+    )
+    product_id = db.Column(db.String(64), nullable=False)
+    product_name = db.Column(db.String(200), nullable=False)
+    variation_name = db.Column(db.String(160), nullable=True)
+    quantity = db.Column(db.Integer, nullable=False)
+    unit_price = db.Column(db.Integer, nullable=False)
+    subtotal = db.Column(db.Integer, nullable=False)
+    image = db.Column(db.String(500), nullable=True)
+
+    order = db.relationship("Order", back_populates="items")
+
+    def to_dict(self) -> dict:
+        return {
+            "productId": self.product_id,
+            "productName": self.product_name,
+            "variationName": self.variation_name,
+            "quantity": self.quantity,
+            "unitPrice": self.unit_price,
+            "subtotal": self.subtotal,
+            "image": self.image,
+        }
+

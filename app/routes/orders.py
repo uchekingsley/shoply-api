@@ -1,0 +1,170 @@
+import random
+from flask import Blueprint, jsonify, request
+from flask_jwt_extended import get_jwt_identity, jwt_required
+
+from app.extensions import db
+from app.models import (
+    CartItemModel,
+    DeliveryAddress,
+    Order,
+    OrderItem,
+    Product,
+    ProductVariation,
+)
+
+orders_bp = Blueprint("orders", __name__)
+
+VALID_PROMO_CODES = {
+    "SHOPLY10": 10,
+    "NAIJA10": 10,
+    "WELCOME": 10,
+}
+
+PAYMENT_LABELS = {
+    "card": "Paystack Card / USSD",
+    "transfer": "Instant Bank Transfer",
+    "cod": "Cash on Delivery",
+}
+
+
+def calculate_nigeria_delivery_fee(state: str) -> int:
+    s = state.lower()
+    if "lagos" in s:
+        return 2500
+    if "abuja" in s:
+        return 3500
+    return 4500
+
+
+@orders_bp.get("")
+@jwt_required()
+def list_orders():
+    """List all orders for the authenticated user, newest first."""
+    user_id = get_jwt_identity()
+    orders = (
+        Order.query.filter_by(user_id=user_id)
+        .order_by(Order.created_at.desc())
+        .all()
+    )
+    return jsonify({"orders": [o.to_dict() for o in orders]}), 200
+
+
+@orders_bp.get("/<order_id>")
+@jwt_required()
+def get_order(order_id: str):
+    """Fetch a single order owned by the authenticated user."""
+    user_id = get_jwt_identity()
+    order = Order.query.filter_by(id=order_id, user_id=user_id).first()
+    if not order:
+        return jsonify({"error": "Order not found."}), 404
+
+    return jsonify({"order": order.to_dict()}), 200
+
+
+@orders_bp.post("")
+@jwt_required()
+def create_order():
+    """
+    Transactional Checkout (PRD Section 11.4 & Rule 11):
+    - Revalidates prices, promo codes, delivery fee, and stock on the server.
+    - Atomically deducts variation stock and saves the order.
+    """
+    user_id = get_jwt_identity()
+    data = request.get_json(silent=True) or {}
+
+    raw_items = data.get("items") or []
+    address_id = (data.get("addressId") or "").strip()
+    payment_method = (data.get("paymentMethod") or "card").strip()
+    promo_code = (data.get("promoCode") or "").strip().upper() or None
+
+    if not raw_items:
+        return jsonify({"error": "Your cart is empty."}), 400
+
+    if payment_method not in PAYMENT_LABELS:
+        return jsonify({"error": "Invalid payment method."}), 400
+
+    address = DeliveryAddress.query.filter_by(id=address_id, user_id=user_id).first()
+    if not address:
+        return jsonify({"error": "Valid delivery address is required."}), 400
+
+    subtotal = 0
+    order_items: list[OrderItem] = []
+
+    for entry in raw_items:
+        product_id = entry.get("productId")
+        variation_id = entry.get("variationId")
+        qty = int(entry.get("quantity") or 0)
+
+        if not product_id or qty <= 0:
+            return jsonify({"error": "Invalid item quantity."}), 400
+
+        product = db.session.get(Product, product_id)
+        if not product:
+            return jsonify({"error": f"Product {product_id} is no longer available."}), 404
+
+        variation = None
+        if variation_id:
+            variation = ProductVariation.query.filter_by(
+                id=variation_id, product_id=product.id
+            ).first()
+            if not variation or not variation.is_available:
+                return jsonify({"error": f'Selected option for "{product.name}" is unavailable.'}), 409
+            if variation.stock < qty:
+                return jsonify({
+                    "error": f'Only {variation.stock} unit(s) left for "{product.name}" ({variation.name}).'
+                }), 409
+            # Atomic stock deduction
+            variation.stock -= qty
+            if variation.stock == 0:
+                variation.is_available = False
+            unit_price = variation.price
+        else:
+            unit_price = product.price
+
+        line_subtotal = unit_price * qty
+        subtotal += line_subtotal
+
+        order_items.append(
+            OrderItem(
+                product_id=product.id,
+                product_name=product.name,
+                variation_name=variation.name if variation else None,
+                quantity=qty,
+                unit_price=unit_price,
+                subtotal=line_subtotal,
+                image=product.images[0] if product.images else None,
+            )
+        )
+
+    discount_percent = VALID_PROMO_CODES.get(promo_code, 0) if promo_code else 0
+    discount = int((subtotal * discount_percent) / 100)
+    delivery_fee = calculate_nigeria_delivery_fee(address.state)
+    total = max(0, subtotal - discount + delivery_fee)
+
+    order_id = f"SHP-{random.randint(10000, 99999)}"
+    while db.session.get(Order, order_id):
+        order_id = f"SHP-{random.randint(10000, 99999)}"
+
+    order = Order(
+        id=order_id,
+        user_id=user_id,
+        status="Processing",
+        timeline_step=1,
+        payment_method=payment_method,
+        payment_label=PAYMENT_LABELS[payment_method],
+        delivery_address_snapshot=address.to_dict(),
+        subtotal=subtotal,
+        discount=discount,
+        delivery_fee=delivery_fee,
+        total=total,
+        promo_code=promo_code if discount_percent > 0 else None,
+        items=order_items,
+    )
+
+    db.session.add(order)
+    # Clear persisted DB cart for this user upon successful order
+    CartItemModel.query.filter_by(user_id=user_id).delete()
+    db.session.commit()
+
+    return jsonify({"order": order.to_dict()}), 201
+
