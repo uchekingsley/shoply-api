@@ -40,6 +40,8 @@ class Order(db.Model):
     timeline_step = db.Column(db.Integer, default=1, nullable=False)
     payment_method = db.Column(db.String(32), nullable=False)  # card | transfer | cod
     payment_label = db.Column(db.String(80), nullable=False)
+    payment_status = db.Column(db.String(32), default="pending", nullable=False)  # pending | paid | failed | cod
+    payment_reference = db.Column(db.String(100), unique=True, nullable=True, index=True)
     # Snapshot of delivery address at purchase time so later edits don't alter past receipts
     delivery_address_snapshot = db.Column(db.JSON, nullable=False)
     subtotal = db.Column(db.Integer, nullable=False)
@@ -64,6 +66,8 @@ class Order(db.Model):
             "timelineStep": self.timeline_step,
             "paymentMethod": self.payment_method,
             "paymentLabel": self.payment_label,
+            "paymentStatus": self.payment_status,
+            "paymentReference": self.payment_reference,
             "deliveryAddress": self.delivery_address_snapshot,
             "items": [item.to_dict() for item in self.items],
             "subtotal": self.subtotal,

@@ -11,6 +11,7 @@ from app.routes import (
     catalog_bp,
     health_bp,
     orders_bp,
+    payments_bp,
 )
 
 
@@ -40,6 +41,7 @@ def create_app(config_name: str | None = None) -> Flask:
     app.register_blueprint(catalog_bp, url_prefix="/api")
     app.register_blueprint(cart_bp, url_prefix="/api/cart")
     app.register_blueprint(orders_bp, url_prefix="/api/orders")
+    app.register_blueprint(payments_bp, url_prefix="/api/payments")
 
     # 3. Clean JWT & Global JSON Error Handlers (PRD Section 11.3)
     @jwt.unauthorized_loader

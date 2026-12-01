@@ -4,6 +4,7 @@ from app.routes.cart import cart_bp
 from app.routes.catalog import catalog_bp
 from app.routes.health import health_bp
 from app.routes.orders import orders_bp
+from app.routes.payments import payments_bp
 
 __all__ = [
     "health_bp",
@@ -12,4 +13,5 @@ __all__ = [
     "catalog_bp",
     "cart_bp",
     "orders_bp",
+    "payments_bp",
 ]

@@ -152,6 +152,7 @@ def create_order():
         timeline_step=1,
         payment_method=payment_method,
         payment_label=PAYMENT_LABELS[payment_method],
+        payment_status="cod" if payment_method == "cod" else "pending",
         delivery_address_snapshot=address.to_dict(),
         subtotal=subtotal,
         discount=discount,
