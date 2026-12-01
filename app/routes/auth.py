@@ -1,3 +1,4 @@
+import re
 import uuid
 from flask import Blueprint, jsonify, request
 from flask_jwt_extended import create_access_token, get_jwt_identity, jwt_required
@@ -6,6 +7,9 @@ from app.extensions import db
 from app.models import User
 
 auth_bp = Blueprint("auth", __name__)
+
+EMAIL_REGEX = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
+PHONE_REGEX = re.compile(r"^(\+?234|0)[789][01]\d{8}$")
 
 
 @auth_bp.post("/register")
@@ -22,6 +26,10 @@ def register():
         return jsonify({"error": "Full name is required."}), 400
     if not email and not phone:
         return jsonify({"error": "Provide an email address or phone number."}), 400
+    if email and not EMAIL_REGEX.match(email):
+        return jsonify({"error": "Please enter a valid email address."}), 400
+    if phone and not PHONE_REGEX.match(phone.replace(" ", "").replace("-", "")):
+        return jsonify({"error": "Please enter a valid Nigerian phone number (e.g. 08031234567)."}), 400
     if len(password) < 6:
         return jsonify({"error": "Password must be at least 6 characters."}), 400
 

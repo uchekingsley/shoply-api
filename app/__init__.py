@@ -1,6 +1,7 @@
 import os
 from dotenv import load_dotenv
 from flask import Flask, jsonify
+from sqlalchemy import text
 
 from app.config import config_by_name
 from app.extensions import cors, db, jwt, migrate
@@ -33,6 +34,21 @@ def create_app(config_name: str | None = None) -> Flask:
     with app.app_context():
         from app import models  # noqa: F401
         db.create_all()
+        # Ensure new payment columns exist on existing PostgreSQL/SQLite orders table
+        try:
+            db.session.execute(
+                text(
+                    "ALTER TABLE orders ADD COLUMN IF NOT EXISTS payment_status VARCHAR(32) NOT NULL DEFAULT 'pending'"
+                )
+            )
+            db.session.execute(
+                text(
+                    "ALTER TABLE orders ADD COLUMN IF NOT EXISTS payment_reference VARCHAR(100)"
+                )
+            )
+            db.session.commit()
+        except Exception:
+            db.session.rollback()
 
     # 2. Register Blueprints under /api
     app.register_blueprint(health_bp, url_prefix="/api")
