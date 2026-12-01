@@ -57,3 +57,4 @@ Server runs at `http://0.0.0.0:5000` (accessible from physical phones on the sam
 | `POST` | `/api/cart/merge` | JWT | Merge guest cart on login |
 | `GET/POST` | `/api/orders` | JWT | List orders or place transactional order |
 | `GET` | `/api/orders/<id>` | JWT | Order tracking & receipt |
+
