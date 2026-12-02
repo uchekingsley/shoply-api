@@ -3,7 +3,7 @@ import uuid
 from flask import Blueprint, jsonify, request
 from flask_jwt_extended import create_access_token, get_jwt_identity, jwt_required
 
-from app.extensions import db
+from app.extensions import db, limiter
 from app.models import User
 
 auth_bp = Blueprint("auth", __name__)
@@ -12,14 +12,25 @@ EMAIL_REGEX = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
 PHONE_REGEX = re.compile(r"^(\+?234|0)[789][01]\d{8}$")
 
 
+def normalize_nigeria_phone(raw: str) -> str:
+    cleaned = raw.replace(" ", "").replace("-", "").strip()
+    if cleaned.startswith("0") and len(cleaned) == 11:
+        return "+234" + cleaned[1:]
+    if cleaned.startswith("234") and len(cleaned) == 13:
+        return "+" + cleaned
+    return cleaned
+
+
 @auth_bp.post("/register")
+@limiter.limit("10 per minute")
 def register():
     """Register a new Shoply customer account and issue a JWT access token."""
     data = request.get_json(silent=True) or {}
 
     full_name = (data.get("fullName") or "").strip()
     email = (data.get("email") or "").strip().lower() or None
-    phone = (data.get("phoneNumber") or "").strip() or None
+    raw_phone = (data.get("phoneNumber") or "").strip() or None
+    phone = normalize_nigeria_phone(raw_phone) if raw_phone else None
     password = data.get("password") or ""
 
     if not full_name:
@@ -28,7 +39,7 @@ def register():
         return jsonify({"error": "Provide an email address or phone number."}), 400
     if email and not EMAIL_REGEX.match(email):
         return jsonify({"error": "Please enter a valid email address."}), 400
-    if phone and not PHONE_REGEX.match(phone.replace(" ", "").replace("-", "")):
+    if phone and not PHONE_REGEX.match(phone):
         return jsonify({"error": "Please enter a valid Nigerian phone number (e.g. 08031234567)."}), 400
     if len(password) < 6:
         return jsonify({"error": "Password must be at least 6 characters."}), 400
@@ -54,6 +65,7 @@ def register():
 
 
 @auth_bp.post("/login")
+@limiter.limit("10 per minute")
 def login():
     """Authenticate an existing customer by email or phone and return a JWT."""
     data = request.get_json(silent=True) or {}
@@ -70,7 +82,10 @@ def login():
     if "@" in identifier:
         user = User.query.filter_by(email=identifier.lower()).first()
     else:
-        user = User.query.filter_by(phone_number=identifier).first()
+        norm_phone = normalize_nigeria_phone(identifier)
+        user = User.query.filter(
+            (User.phone_number == norm_phone) | (User.phone_number == identifier)
+        ).first()
 
     if not user or not user.check_password(password):
         return jsonify({"error": "Invalid credentials."}), 401

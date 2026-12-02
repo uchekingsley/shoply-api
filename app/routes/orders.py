@@ -1,4 +1,4 @@
-import random
+import uuid
 from flask import Blueprint, jsonify, request
 from flask_jwt_extended import get_jwt_identity, jwt_required
 
@@ -39,14 +39,24 @@ def calculate_nigeria_delivery_fee(state: str) -> int:
 @orders_bp.get("")
 @jwt_required()
 def list_orders():
-    """List all orders for the authenticated user, newest first."""
+    """List all orders for the authenticated user, newest first (paginated)."""
     user_id = get_jwt_identity()
-    orders = (
+    page = max(1, request.args.get("page", default=1, type=int))
+    limit = min(50, max(1, request.args.get("limit", default=20, type=int)))
+    paginated = (
         Order.query.filter_by(user_id=user_id)
         .order_by(Order.created_at.desc())
-        .all()
+        .paginate(page=page, per_page=limit, error_out=False)
     )
-    return jsonify({"orders": [o.to_dict() for o in orders]}), 200
+    return jsonify({
+        "orders": [o.to_dict() for o in paginated.items],
+        "pagination": {
+            "page": page,
+            "limit": limit,
+            "total": paginated.total,
+            "pages": paginated.pages,
+        },
+    }), 200
 
 
 @orders_bp.get("/<order_id>")
@@ -152,9 +162,9 @@ def create_order():
     delivery_fee = calculate_nigeria_delivery_fee(address.state)
     total = max(0, subtotal - discount + delivery_fee)
 
-    order_id = f"SHP-{random.randint(10000, 99999)}"
+    order_id = f"SHP-{uuid.uuid4().hex[:8].upper()}"
     while db.session.get(Order, order_id):
-        order_id = f"SHP-{random.randint(10000, 99999)}"
+        order_id = f"SHP-{uuid.uuid4().hex[:8].upper()}"
 
     order = Order(
         id=order_id,

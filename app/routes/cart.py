@@ -37,12 +37,21 @@ def merge_guest_cart():
     user_id = get_jwt_identity()
     data = request.get_json(silent=True) or {}
     guest_items = data.get("items") or []
+    if not isinstance(guest_items, list):
+        return jsonify({"error": "items must be a list."}), 400
+
     warnings: list[str] = []
 
     for entry in guest_items:
+        if not isinstance(entry, dict):
+            continue
         product_id = entry.get("productId")
         variation_id = entry.get("variationId")
-        qty = int(entry.get("quantity") or 1)
+        try:
+            qty = int(entry.get("quantity") or 1)
+        except (TypeError, ValueError):
+            continue
+
         if not product_id or qty <= 0:
             continue
 
@@ -51,7 +60,15 @@ def merge_guest_cart():
             warnings.append(f"Removed unavailable product ({product_id}).")
             continue
 
-        variation = db.session.get(ProductVariation, variation_id) if variation_id else None
+        variation = None
+        if variation_id:
+            variation = ProductVariation.query.filter_by(
+                id=variation_id, product_id=product.id
+            ).first()
+            if not variation:
+                warnings.append(f'Skipped unknown variation for "{product.name}".')
+                continue
+
         max_stock = variation.stock if variation else 99
         if max_stock <= 0 or (variation and not variation.is_available):
             warnings.append(f'"{product.name}" is out of stock and was skipped.')
@@ -86,3 +103,42 @@ def merge_guest_cart():
         "warnings": warnings,
     }), 200
 
+
+@cart_bp.patch("/<item_id>")
+@jwt_required()
+def update_cart_item(item_id: str):
+    """Update quantity of a persisted cart item (or delete if <= 0)."""
+    user_id = get_jwt_identity()
+    item = CartItemModel.query.filter_by(id=item_id, user_id=user_id).first()
+    if not item:
+        return jsonify({"error": "Cart item not found."}), 404
+
+    data = request.get_json(silent=True) or {}
+    try:
+        qty = int(data.get("quantity"))
+    except (TypeError, ValueError):
+        return jsonify({"error": "quantity must be a valid integer."}), 400
+
+    if qty <= 0:
+        db.session.delete(item)
+        db.session.commit()
+        return jsonify({"deleted": True, "id": item_id}), 200
+
+    max_stock = item.variation.stock if item.variation else 99
+    item.quantity = min(qty, max_stock)
+    db.session.commit()
+    return jsonify({"item": _serialize_cart_item(item)}), 200
+
+
+@cart_bp.delete("/<item_id>")
+@jwt_required()
+def delete_cart_item(item_id: str):
+    """Remove a single item from the persisted cart."""
+    user_id = get_jwt_identity()
+    item = CartItemModel.query.filter_by(id=item_id, user_id=user_id).first()
+    if not item:
+        return jsonify({"error": "Cart item not found."}), 404
+
+    db.session.delete(item)
+    db.session.commit()
+    return jsonify({"deleted": True, "id": item_id}), 200

@@ -4,7 +4,7 @@ from flask import Flask, jsonify
 from sqlalchemy import text
 
 from app.config import config_by_name
-from app.extensions import cors, db, jwt, migrate
+from app.extensions import cors, db, jwt, limiter, migrate
 from app.routes import (
     addresses_bp,
     auth_bp,
@@ -41,6 +41,7 @@ def create_app(config_name: str | None = None) -> Flask:
     migrate.init_app(app, db)
     jwt.init_app(app)
     cors.init_app(app, resources={r"/api/*": {"origins": "*"}})
+    limiter.init_app(app)
 
     # Import models so SQLAlchemy and Flask-Migrate register all tables
     with app.app_context():

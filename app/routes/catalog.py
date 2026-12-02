@@ -49,8 +49,19 @@ def list_products():
     else:
         q = q.order_by(Product.is_best_seller.desc(), Product.rating.desc())
 
-    products = q.all()
-    return jsonify({"products": [p.to_dict() for p in products]}), 200
+    page = max(1, request.args.get("page", default=1, type=int))
+    limit = min(100, max(1, request.args.get("limit", default=20, type=int)))
+    paginated = q.paginate(page=page, per_page=limit, error_out=False)
+
+    return jsonify({
+        "products": [p.to_dict() for p in paginated.items],
+        "pagination": {
+            "page": page,
+            "limit": limit,
+            "total": paginated.total,
+            "pages": paginated.pages,
+        },
+    }), 200
 
 
 @catalog_bp.get("/products/<product_id>")
