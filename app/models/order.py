@@ -106,3 +106,51 @@ class OrderItem(db.Model):
             "image": self.image,
         }
 
+
+
+class WishlistItem(db.Model):
+    __tablename__ = "wishlist_items"
+
+    id = db.Column(db.String(128), primary_key=True)  # f"{user_id}_{product_id}"
+    user_id = db.Column(
+        db.String(64), db.ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    product_id = db.Column(
+        db.String(64), db.ForeignKey("products.id", ondelete="CASCADE"), nullable=False
+    )
+    created_at = db.Column(
+        db.DateTime, default=lambda: datetime.now(timezone.utc), nullable=False
+    )
+
+    product = db.relationship("Product")
+
+
+class ProductReview(db.Model):
+    __tablename__ = "product_reviews"
+
+    id = db.Column(db.String(64), primary_key=True)
+    product_id = db.Column(
+        db.String(64), db.ForeignKey("products.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    user_id = db.Column(
+        db.String(64), db.ForeignKey("users.id", ondelete="CASCADE"), nullable=False
+    )
+    user_name = db.Column(db.String(120), nullable=False)
+    rating = db.Column(db.Integer, nullable=False)  # 1-5
+    comment = db.Column(db.Text, nullable=False)
+    is_verified_purchase = db.Column(db.Boolean, default=True, nullable=False)
+    created_at = db.Column(
+        db.DateTime, default=lambda: datetime.now(timezone.utc), nullable=False
+    )
+
+    def to_dict(self) -> dict:
+        return {
+            "id": self.id,
+            "productId": self.product_id,
+            "userId": self.user_id,
+            "userName": self.user_name,
+            "rating": self.rating,
+            "comment": self.comment,
+            "isVerifiedPurchase": self.is_verified_purchase,
+            "createdAt": self.created_at.isoformat(),
+        }

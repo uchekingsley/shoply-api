@@ -10,12 +10,12 @@ class Config:
     JWT_ACCESS_TOKEN_EXPIRES = timedelta(days=7)
 
     _raw_db_url = os.getenv("DATABASE_URL", "sqlite:///shoply.db")
-    # Render/Heroku sometimes provide postgres://, but SQLAlchemy 2.x requires postgresql://
-    SQLALCHEMY_DATABASE_URI = (
-        _raw_db_url.replace("postgres://", "postgresql://", 1)
-        if _raw_db_url.startswith("postgres://")
-        else _raw_db_url
-    )
+    if _raw_db_url.startswith("postgres://"):
+        SQLALCHEMY_DATABASE_URI = _raw_db_url.replace("postgres://", "postgresql+psycopg://", 1)
+    elif _raw_db_url.startswith("postgresql://"):
+        SQLALCHEMY_DATABASE_URI = _raw_db_url.replace("postgresql://", "postgresql+psycopg://", 1)
+    else:
+        SQLALCHEMY_DATABASE_URI = _raw_db_url
     SQLALCHEMY_TRACK_MODIFICATIONS = False
 
 

@@ -1,7 +1,10 @@
+import uuid
 from flask import Blueprint, jsonify, request
+from flask_jwt_extended import get_jwt_identity, jwt_required
 from sqlalchemy import or_
 
-from app.models import Category, Product
+from app.extensions import db
+from app.models import Category, Order, OrderItem, Product, ProductReview, User
 
 catalog_bp = Blueprint("catalog", __name__)
 
@@ -61,3 +64,68 @@ def get_product(product_id: str):
 
     return jsonify({"product": product.to_dict()}), 200
 
+
+
+@catalog_bp.get("/products/<product_id>/reviews")
+def list_product_reviews(product_id: str):
+    """List all reviews for a product, newest first."""
+    reviews = (
+        ProductReview.query.filter_by(product_id=product_id)
+        .order_by(ProductReview.created_at.desc())
+        .all()
+    )
+    return jsonify({"reviews": [r.to_dict() for r in reviews]}), 200
+
+
+@catalog_bp.post("/products/<product_id>/reviews")
+@jwt_required()
+def create_product_review(product_id: str):
+    """
+    PRD Rules 8 & 9:
+    - Only verified purchasers may review products.
+    - Reviews use a 1-5 star rating and written text.
+    """
+    user_id = get_jwt_identity()
+    product = db.session.get(Product, product_id)
+    if not product:
+        return jsonify({"error": "Product not found."}), 404
+
+    has_purchased = (
+        db.session.query(OrderItem.id)
+        .join(Order, OrderItem.order_id == Order.id)
+        .filter(Order.user_id == user_id, OrderItem.product_id == product_id)
+        .first()
+    )
+    if not has_purchased:
+        return jsonify({
+            "error": "Only verified purchasers can review this product."
+        }), 403
+
+    data = request.get_json(silent=True) or {}
+    rating = data.get("rating")
+    comment = (data.get("comment") or "").strip()
+
+    if not isinstance(rating, int) or rating < 1 or rating > 5:
+        return jsonify({"error": "Rating must be between 1 and 5 stars."}), 400
+    if len(comment) < 5:
+        return jsonify({"error": "Review comment must be at least 5 characters."}), 400
+
+    user = db.session.get(User, user_id)
+    review = ProductReview(
+        id=f"rev-{uuid.uuid4().hex[:8]}",
+        product_id=product_id,
+        user_id=user_id,
+        user_name=user.full_name if user else "Shoply Customer",
+        rating=rating,
+        comment=comment,
+        is_verified_purchase=True,
+    )
+    db.session.add(review)
+    db.session.flush()
+
+    all_reviews = ProductReview.query.filter_by(product_id=product_id).all()
+    product.review_count = len(all_reviews)
+    product.rating = round(sum(r.rating for r in all_reviews) / len(all_reviews), 1)
+    db.session.commit()
+
+    return jsonify({"review": review.to_dict()}), 201

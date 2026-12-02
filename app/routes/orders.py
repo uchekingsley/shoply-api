@@ -77,7 +77,7 @@ def create_order():
     payment_method = (data.get("paymentMethod") or "card").strip()
     promo_code = (data.get("promoCode") or "").strip().upper() or None
 
-    if not raw_items:
+    if not isinstance(raw_items, list) or not raw_items:
         return jsonify({"error": "Your cart is empty."}), 400
 
     if payment_method not in PAYMENT_LABELS:
@@ -91,9 +91,15 @@ def create_order():
     order_items: list[OrderItem] = []
 
     for entry in raw_items:
+        if not isinstance(entry, dict):
+            return jsonify({"error": "Invalid cart item format."}), 400
+
         product_id = entry.get("productId")
         variation_id = entry.get("variationId")
-        qty = int(entry.get("quantity") or 0)
+        try:
+            qty = int(entry.get("quantity"))
+        except (TypeError, ValueError):
+            return jsonify({"error": "Item quantity must be a valid integer."}), 400
 
         if not product_id or qty <= 0:
             return jsonify({"error": "Invalid item quantity."}), 400
@@ -102,11 +108,16 @@ def create_order():
         if not product:
             return jsonify({"error": f"Product {product_id} is no longer available."}), 404
 
+        if product.variations and not variation_id:
+            return jsonify({"error": f'Please select a variation for "{product.name}".'}), 400
+
         variation = None
         if variation_id:
-            variation = ProductVariation.query.filter_by(
-                id=variation_id, product_id=product.id
-            ).first()
+            variation = (
+                ProductVariation.query.filter_by(id=variation_id, product_id=product.id)
+                .with_for_update()
+                .first()
+            )
             if not variation or not variation.is_available:
                 return jsonify({"error": f'Selected option for "{product.name}" is unavailable.'}), 409
             if variation.stock < qty:
@@ -169,3 +180,33 @@ def create_order():
 
     return jsonify({"order": order.to_dict()}), 201
 
+
+
+@orders_bp.patch("/<order_id>/cancel")
+@jwt_required()
+def cancel_order(order_id: str):
+    """Cancel a Processing order and restore reserved variation stock."""
+    user_id = get_jwt_identity()
+    order = Order.query.filter_by(id=order_id, user_id=user_id).first()
+    if not order:
+        return jsonify({"error": "Order not found."}), 404
+
+    if order.status != "Processing":
+        return jsonify({"error": "Only Processing orders can be cancelled."}), 400
+
+    for item in order.items:
+        if item.variation_name:
+            variation = (
+                ProductVariation.query.filter_by(
+                    product_id=item.product_id, name=item.variation_name
+                )
+                .with_for_update()
+                .first()
+            )
+            if variation:
+                variation.stock += item.quantity
+                variation.is_available = variation.stock > 0
+
+    order.status = "Cancelled"
+    db.session.commit()
+    return jsonify({"order": order.to_dict()}), 200

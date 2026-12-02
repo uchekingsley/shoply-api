@@ -13,6 +13,7 @@ from app.routes import (
     health_bp,
     orders_bp,
     payments_bp,
+    wishlist_bp,
 )
 
 
@@ -23,6 +24,17 @@ def create_app(config_name: str | None = None) -> Flask:
     env = config_name or os.getenv("FLASK_ENV", "development")
     app = Flask(__name__)
     app.config.from_object(config_by_name.get(env, config_by_name["development"]))
+
+    if env == "production":
+        if (
+            not os.getenv("SECRET_KEY")
+            or app.config["SECRET_KEY"] == "dev-secret-key-change-me"
+            or not os.getenv("JWT_SECRET_KEY")
+            or app.config["JWT_SECRET_KEY"] == "dev-jwt-secret-change-me"
+        ):
+            raise RuntimeError(
+                "SECRET_KEY and JWT_SECRET_KEY must be set in production."
+            )
 
     # 1. Bind extensions to this app instance
     db.init_app(app)
@@ -58,6 +70,7 @@ def create_app(config_name: str | None = None) -> Flask:
     app.register_blueprint(cart_bp, url_prefix="/api/cart")
     app.register_blueprint(orders_bp, url_prefix="/api/orders")
     app.register_blueprint(payments_bp, url_prefix="/api/payments")
+    app.register_blueprint(wishlist_bp, url_prefix="/api/wishlist")
 
     # 3. Clean JWT & Global JSON Error Handlers (PRD Section 11.3)
     @jwt.unauthorized_loader

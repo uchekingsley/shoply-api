@@ -34,6 +34,9 @@ def initialize_payment():
     if not order:
         return jsonify({"error": "Order not found."}), 404
 
+    if order.payment_method == "cod":
+        return jsonify({"error": "Cash on Delivery orders do not use Paystack."}), 400
+
     if order.payment_status == "paid":
         return jsonify({"error": "This order has already been paid."}), 400
 
@@ -43,7 +46,11 @@ def initialize_payment():
 
     user = db.session.get(User, user_id)
     email = (user.email if user and user.email else None) or "customer@shoply.ng"
-    reference = f"{order.id}-{int(time.time())}"
+    reference = (
+        order.payment_reference
+        if order.payment_reference and order.payment_status == "pending"
+        else f"{order.id}-{int(time.time())}"
+    )
 
     payload: dict = {
         "email": email,
