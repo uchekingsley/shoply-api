@@ -140,3 +140,35 @@ def create_product_review(product_id: str):
     db.session.commit()
 
     return jsonify({"review": review.to_dict()}), 201
+
+
+@catalog_bp.get("/banners")
+def list_banners():
+    """Return promotional carousel banners for the Home screen."""
+    banners = [
+        {
+            "id": "banner-1",
+            "tag": "Limited Offer",
+            "title": "First Purchase Enjoy a Special Offer",
+            "subtitle": "Use code SHOPLY10 at checkout",
+            "imageUrl": "https://images.unsplash.com/photo-1618366712010-f4ae9c647dcb?w=400&q=80",
+            "targetCategory": "cat-electronics",
+        },
+        {
+            "id": "banner-2",
+            "tag": "Flash Deal",
+            "title": "Up to 25% Off Flagship Phones",
+            "subtitle": "Same-day dispatch in Lagos & Abuja",
+            "imageUrl": "https://images.unsplash.com/photo-1695048133142-1a20484d2569?w=400&q=80",
+            "targetCategory": "cat-phones",
+        },
+        {
+            "id": "banner-3",
+            "tag": "New Arrivals",
+            "title": "Lagos Streetwear & Ankara Fits",
+            "subtitle": "Fresh drops tailored for comfort",
+            "imageUrl": "https://images.unsplash.com/photo-1551028719-00167b16eac5?w=400&q=80",
+            "targetCategory": "cat-fashion",
+        },
+    ]
+    return jsonify({"banners": banners}), 200
