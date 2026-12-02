@@ -10,6 +10,7 @@ from app.routes import (
     auth_bp,
     cart_bp,
     catalog_bp,
+    docs_bp,
     health_bp,
     orders_bp,
     payments_bp,
@@ -66,9 +67,15 @@ def create_app(config_name: str | None = None) -> Flask:
     # 2. Register Blueprints under /api
     @app.get("/")
     def root_index():
-        return jsonify({"service": "Shoply API", "status": "ok", "health": "/api/health"}), 200
+        return jsonify({
+            "service": "Shoply API",
+            "status": "ok",
+            "health": "/api/health",
+            "docs": "/api/docs",
+        }), 200
 
     app.register_blueprint(health_bp, url_prefix="/api")
+    app.register_blueprint(docs_bp, url_prefix="/api")
     app.register_blueprint(auth_bp, url_prefix="/api/auth")
     app.register_blueprint(addresses_bp, url_prefix="/api/addresses")
     app.register_blueprint(catalog_bp, url_prefix="/api")

@@ -2,6 +2,7 @@ from app.routes.addresses import addresses_bp
 from app.routes.auth import auth_bp
 from app.routes.cart import cart_bp
 from app.routes.catalog import catalog_bp
+from app.routes.docs import docs_bp
 from app.routes.health import health_bp
 from app.routes.orders import orders_bp
 from app.routes.payments import payments_bp
@@ -12,6 +13,7 @@ __all__ = [
     "auth_bp",
     "addresses_bp",
     "catalog_bp",
+    "docs_bp",
     "cart_bp",
     "orders_bp",
     "payments_bp",
