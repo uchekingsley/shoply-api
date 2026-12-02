@@ -64,6 +64,19 @@ class Order(db.Model):
             "createdAt": self.created_at.isoformat(),
             "status": self.status,
             "timelineStep": self.timeline_step,
+            "estimatedDelivery": (
+                "Delivered"
+                if self.status == "Delivered"
+                else "Cancelled"
+                if self.status == "Cancelled"
+                else "Arriving Today, 2:00 – 5:00 PM"
+            ),
+            "courierHub": "Shoply Express • Ikeja Dispatch Hub",
+            "riderInfo": (
+                "Tunde A. (+234 809 555 0199)"
+                if self.timeline_step >= 3 and self.status != "Cancelled"
+                else None
+            ),
             "paymentMethod": self.payment_method,
             "paymentLabel": self.payment_label,
             "paymentStatus": self.payment_status,

@@ -142,3 +142,53 @@ def delete_cart_item(item_id: str):
     db.session.delete(item)
     db.session.commit()
     return jsonify({"deleted": True, "id": item_id}), 200
+
+
+@cart_bp.post("/validate-promo")
+def validate_promo():
+    """Validate a promo code and return the discount amount in Naira."""
+    data = request.get_json(silent=True) or {}
+    code = (data.get("code") or "").strip().upper()
+    subtotal = float(data.get("subtotal") or 0)
+
+    if not code:
+        return jsonify({"valid": False, "message": "Please enter a promo code."}), 400
+
+    if code == "SHOPLY10":
+        discount = round(subtotal * 0.10, 2)
+        return jsonify({
+            "valid": True,
+            "code": code,
+            "discountAmount": discount,
+            "message": "10% discount applied!",
+        }), 200
+
+    if code == "NAIJA5000":
+        if subtotal < 50000:
+            return jsonify({
+                "valid": False,
+                "code": code,
+                "discountAmount": 0,
+                "message": "NAIJA5000 requires a minimum subtotal of ₦50,000.",
+            }), 400
+        return jsonify({
+            "valid": True,
+            "code": code,
+            "discountAmount": 5000,
+            "message": "₦5,000 discount applied!",
+        }), 200
+
+    if code == "FREESHIP":
+        return jsonify({
+            "valid": True,
+            "code": code,
+            "discountAmount": 2500,
+            "message": "Free shipping (₦2,500 off) applied!",
+        }), 200
+
+    return jsonify({
+        "valid": False,
+        "code": code,
+        "discountAmount": 0,
+        "message": "Invalid or expired promo code.",
+    }), 400

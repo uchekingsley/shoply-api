@@ -142,33 +142,67 @@ def create_product_review(product_id: str):
     return jsonify({"review": review.to_dict()}), 201
 
 
+PROMO_BANNERS = [
+    {
+        "id": "banner-1",
+        "tag": "Limited Offer",
+        "title": "First Purchase Enjoy a Special Offer",
+        "subtitle": "Use code SHOPLY10 at checkout",
+        "imageUrl": "https://images.unsplash.com/photo-1618366712010-f4ae9c647dcb?w=400&q=80",
+        "targetCategory": "cat-electronics",
+    },
+    {
+        "id": "banner-2",
+        "tag": "Flash Deal",
+        "title": "Up to 25% Off Smartphones & Tech",
+        "subtitle": "Same-day dispatch in Lagos & Abuja",
+        "imageUrl": "https://images.unsplash.com/photo-1695048133142-1a20484d2569?w=400&q=80",
+        "targetCategory": "cat-phones",
+    },
+    {
+        "id": "banner-3",
+        "tag": "New Arrivals",
+        "title": "Fresh Lagos Streetwear Drops",
+        "subtitle": "Heavyweight cotton & Ankara bombers",
+        "imageUrl": "https://images.unsplash.com/photo-1521572163474-6864f9cf17ab?w=400&q=80",
+        "targetCategory": "cat-fashion",
+    },
+]
+
+
 @catalog_bp.get("/banners")
 def list_banners():
-    """Return promotional carousel banners for the Home screen."""
-    banners = [
-        {
-            "id": "banner-1",
-            "tag": "Limited Offer",
-            "title": "First Purchase Enjoy a Special Offer",
-            "subtitle": "Use code SHOPLY10 at checkout",
-            "imageUrl": "https://images.unsplash.com/photo-1618366712010-f4ae9c647dcb?w=400&q=80",
-            "targetCategory": "cat-electronics",
-        },
-        {
-            "id": "banner-2",
-            "tag": "Flash Deal",
-            "title": "Up to 25% Off Flagship Phones",
-            "subtitle": "Same-day dispatch in Lagos & Abuja",
-            "imageUrl": "https://images.unsplash.com/photo-1695048133142-1a20484d2569?w=400&q=80",
-            "targetCategory": "cat-phones",
-        },
-        {
-            "id": "banner-3",
-            "tag": "New Arrivals",
-            "title": "Lagos Streetwear & Ankara Fits",
-            "subtitle": "Fresh drops tailored for comfort",
-            "imageUrl": "https://images.unsplash.com/photo-1551028719-00167b16eac5?w=400&q=80",
-            "targetCategory": "cat-fashion",
-        },
-    ]
-    return jsonify({"banners": banners}), 200
+    """Return promotional banners for the Home curved SVG carousel."""
+    return jsonify({"banners": PROMO_BANNERS}), 200
+
+
+@catalog_bp.get("/products/<product_id>/similar")
+def list_similar_products(product_id: str):
+    """Return Jumia-style similar product suggestions for the PDP."""
+    product = Product.query.filter(
+        or_(Product.id == product_id, Product.slug == product_id)
+    ).first()
+    if not product:
+        return jsonify({"error": "Product not found."}), 404
+
+    similar = (
+        Product.query.filter(
+            Product.category_id == product.category_id,
+            Product.id != product.id,
+        )
+        .limit(6)
+        .all()
+    )
+    if len(similar) < 4:
+        extra = (
+            Product.query.filter(Product.id != product.id)
+            .order_by(Product.rating.desc())
+            .limit(6 - len(similar))
+            .all()
+        )
+        seen = {p.id for p in similar}
+        for p in extra:
+            if p.id not in seen:
+                similar.append(p)
+
+    return jsonify({"products": [p.to_dict() for p in similar]}), 200

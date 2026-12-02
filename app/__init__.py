@@ -64,6 +64,10 @@ def create_app(config_name: str | None = None) -> Flask:
             db.session.rollback()
 
     # 2. Register Blueprints under /api
+    @app.get("/")
+    def root_index():
+        return jsonify({"service": "Shoply API", "status": "ok", "health": "/api/health"}), 200
+
     app.register_blueprint(health_bp, url_prefix="/api")
     app.register_blueprint(auth_bp, url_prefix="/api/auth")
     app.register_blueprint(addresses_bp, url_prefix="/api/addresses")
