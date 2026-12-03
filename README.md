@@ -70,13 +70,19 @@ backend/
 | **Cart** | `DELETE` | `/api/cart/<item_id>` | JWT | Remove item from cart |
 | **Cart** | `POST` | `/api/cart/validate-promo` | Public | Validate promo codes (`SHOPLY10`, `NAIJA5000`, `FREESHIP`) |
 | **Orders** | `GET` | `/api/orders` | JWT | List user orders (paginated) |
+| **Orders** | `GET` | `/api/orders/<id>` | JWT | Get single order details |
 | **Orders** | `POST` | `/api/orders` | JWT | Create order & compute Naira totals/delivery fee |
 | **Orders** | `PATCH` | `/api/orders/<id>/cancel` | JWT | Cancel a `Processing` order |
 | **Payments** | `POST` | `/api/payments/initialize` | JWT | Initialize Paystack transaction in kobo (`total * 100`) |
 | **Payments** | `GET` | `/api/payments/verify/<ref>` | JWT | Verify Paystack transaction server-to-server |
 | **Payments** | `POST` | `/api/payments/webhook` | HMAC | Idempotent Paystack `charge.success` webhook |
-| **Addresses** | `GET/POST` | `/api/addresses` | JWT | List or create Nigerian delivery addresses |
-| **Wishlist** | `GET/POST` | `/api/wishlist` | JWT | List or toggle wishlist items |
+| **Addresses** | `GET` | `/api/addresses` | JWT | List saved Nigerian delivery addresses |
+| **Addresses** | `POST` | `/api/addresses` | JWT | Create a new Nigerian delivery address |
+| **Addresses** | `PATCH` | `/api/addresses/<id>/default` | JWT | Set an address as default |
+| **Addresses** | `DELETE` | `/api/addresses/<id>` | JWT | Delete a saved delivery address |
+| **Wishlist** | `GET` | `/api/wishlist` | JWT | List wishlist items |
+| **Wishlist** | `POST` | `/api/wishlist/<product_id>` | JWT | Add a product to wishlist |
+| **Wishlist** | `DELETE` | `/api/wishlist/<product_id>` | JWT | Remove a product from wishlist |
 
 ---
 
