@@ -59,6 +59,8 @@ backend/
 | **Auth** | `POST` | `/api/auth/forgot-password` | Public | Generate 6-digit password reset code (rate-limited) |
 | **Auth** | `POST` | `/api/auth/verify-reset-code` | Public | Validate 6-digit reset code |
 | **Auth** | `POST` | `/api/auth/reset-password` | Public | Set new password using verified code |
+| **Catalog** | `GET` | `/api/categories` | Public | List product categories |
+| **Catalog** | `GET` | `/api/banners` | Public | List promotional home banners |
 | **Catalog** | `GET` | `/api/products` | Public | List products with search & category filters |
 | **Catalog** | `GET` | `/api/products/<id>` | Public | Get product details |
 | **Catalog** | `GET` | `/api/products/<id>/similar` | Public | Same-category + top-rated fallback suggestions |
