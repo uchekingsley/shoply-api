@@ -382,3 +382,4 @@ def swagger_ui():
 </body>
 </html>"""
     return Response(html, mimetype="text/html")
+

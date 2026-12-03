@@ -1,3 +1,4 @@
+from datetime import datetime, timedelta, timezone
 import uuid
 from flask import Blueprint, jsonify, request
 from flask_jwt_extended import get_jwt_identity, jwt_required
@@ -10,6 +11,7 @@ from app.models import (
     OrderItem,
     Product,
     ProductVariation,
+    PromoCode,
 )
 
 orders_bp = Blueprint("orders", __name__)
@@ -36,10 +38,40 @@ def calculate_nigeria_delivery_fee(state: str) -> int:
     return 4500
 
 
+def expire_stale_pending_orders(minutes: int = 30) -> int:
+    """Cancel unpaid non-COD orders older than `minutes` and restore variation stock."""
+    cutoff = datetime.now(timezone.utc) - timedelta(minutes=minutes)
+    stale_orders = Order.query.filter(
+        Order.payment_method != "cod",
+        Order.payment_status == "pending",
+        Order.status == "Processing",
+        Order.created_at < cutoff,
+    ).all()
+
+    if not stale_orders:
+        return 0
+
+    for order in stale_orders:
+        order.status = "Cancelled"
+        order.payment_status = "failed"
+        for item in order.items:
+            if item.variation_name:
+                variation = ProductVariation.query.filter_by(
+                    product_id=item.product_id, name=item.variation_name
+                ).first()
+                if variation:
+                    variation.stock += item.quantity
+                    variation.is_available = True
+
+    db.session.commit()
+    return len(stale_orders)
+
+
 @orders_bp.get("")
 @jwt_required()
 def list_orders():
     """List all orders for the authenticated user, newest first (paginated)."""
+    expire_stale_pending_orders()
     user_id = get_jwt_identity()
     page = max(1, request.args.get("page", default=1, type=int))
     limit = min(50, max(1, request.args.get("limit", default=20, type=int)))
@@ -157,8 +189,16 @@ def create_order():
             )
         )
 
-    discount_percent = VALID_PROMO_CODES.get(promo_code, 0) if promo_code else 0
-    discount = int((subtotal * discount_percent) / 100)
+    discount = 0
+    if promo_code:
+        promo = db.session.get(PromoCode, promo_code.upper())
+        if promo:
+            valid, promo_discount, _ = promo.compute_discount(subtotal)
+            if valid:
+                discount = int(promo_discount)
+                promo.uses_count += 1
+        elif promo_code in VALID_PROMO_CODES:
+            discount = int((subtotal * VALID_PROMO_CODES[promo_code]) / 100)
     delivery_fee = calculate_nigeria_delivery_fee(address.state)
     total = max(0, subtotal - discount + delivery_fee)
 

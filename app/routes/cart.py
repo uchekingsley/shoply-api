@@ -146,7 +146,9 @@ def delete_cart_item(item_id: str):
 
 @cart_bp.post("/validate-promo")
 def validate_promo():
-    """Validate a promo code and return the discount amount in Naira."""
+    """Validate a promo code against the promo_codes table."""
+    from app.models import PromoCode
+
     data = request.get_json(silent=True) or {}
     code = (data.get("code") or "").strip().upper()
     subtotal = float(data.get("subtotal") or 0)
@@ -154,41 +156,28 @@ def validate_promo():
     if not code:
         return jsonify({"valid": False, "message": "Please enter a promo code."}), 400
 
-    if code == "SHOPLY10":
-        discount = round(subtotal * 0.10, 2)
-        return jsonify({
-            "valid": True,
-            "code": code,
-            "discountAmount": discount,
-            "message": "10% discount applied!",
-        }), 200
+    # Ensure default promo codes exist if table is empty
+    if PromoCode.query.count() == 0:
+        db.session.add_all([
+            PromoCode(code="SHOPLY10", discount_type="percent", discount_value=10, min_subtotal=0),
+            PromoCode(code="NAIJA5000", discount_type="fixed", discount_value=5000, min_subtotal=50000),
+            PromoCode(code="FREESHIP", discount_type="fixed", discount_value=2500, min_subtotal=0),
+        ])
+        db.session.commit()
 
-    if code == "NAIJA5000":
-        if subtotal < 50000:
-            return jsonify({
-                "valid": False,
-                "code": code,
-                "discountAmount": 0,
-                "message": "NAIJA5000 requires a minimum subtotal of ₦50,000.",
-            }), 400
+    promo = db.session.get(PromoCode, code)
+    if not promo:
         return jsonify({
-            "valid": True,
+            "valid": False,
             "code": code,
-            "discountAmount": 5000,
-            "message": "₦5,000 discount applied!",
-        }), 200
+            "discountAmount": 0,
+            "message": "Invalid or expired promo code.",
+        }), 400
 
-    if code == "FREESHIP":
-        return jsonify({
-            "valid": True,
-            "code": code,
-            "discountAmount": 2500,
-            "message": "Free shipping (₦2,500 off) applied!",
-        }), 200
-
+    valid, discount, message = promo.compute_discount(subtotal)
     return jsonify({
-        "valid": False,
+        "valid": valid,
         "code": code,
-        "discountAmount": 0,
-        "message": "Invalid or expired promo code.",
-    }), 400
+        "discountAmount": discount,
+        "message": message,
+    }), (200 if valid else 400)

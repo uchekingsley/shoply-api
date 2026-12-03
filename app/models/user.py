@@ -12,6 +12,7 @@ class User(db.Model):
     email = db.Column(db.String(160), unique=True, nullable=True, index=True)
     phone_number = db.Column(db.String(32), unique=True, nullable=True, index=True)
     password_hash = db.Column(db.String(256), nullable=False)
+    role = db.Column(db.String(24), default="customer", nullable=False)
     created_at = db.Column(
         db.DateTime, default=lambda: datetime.now(timezone.utc), nullable=False
     )
@@ -36,6 +37,7 @@ class User(db.Model):
             "fullName": self.full_name,
             "email": self.email,
             "phoneNumber": self.phone_number,
+            "role": self.role,
             "isGuest": False,
             "addresses": addr_list,
             "defaultAddressId": default_addr,

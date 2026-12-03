@@ -182,9 +182,15 @@ def forgot_password():
     code = f"{random.randint(100000, 999999)}"
     _RESET_CODES[user.id] = (code, time.time() + 15 * 60)
 
+    from app.services.notifications_sender import send_otp_email, send_otp_sms
+
+    if "@" in identifier and user.email:
+        send_otp_email(user.email, code)
+    elif user.phone_number:
+        send_otp_sms(user.phone_number, code)
+
     return jsonify({
-        "message": "A 6-digit reset code has been generated.",
-        "demoCode": code,
+        "message": "If an account matches that email or phone, a 6-digit reset code has been sent.",
     }), 200
 
 

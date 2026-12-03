@@ -4,6 +4,7 @@ from app.models.order import (
     Order,
     OrderItem,
     ProductReview,
+    PromoCode,
     WishlistItem,
 )
 from app.models.user import DeliveryAddress, User
@@ -19,5 +20,6 @@ __all__ = [
     "OrderItem",
     "WishlistItem",
     "ProductReview",
+    "PromoCode",
 ]
 

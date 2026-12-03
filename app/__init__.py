@@ -7,6 +7,7 @@ from app.config import config_by_name
 from app.extensions import cors, db, jwt, limiter, migrate
 from app.routes import (
     addresses_bp,
+    admin_bp,
     auth_bp,
     cart_bp,
     catalog_bp,
@@ -60,6 +61,11 @@ def create_app(config_name: str | None = None) -> Flask:
                     "ALTER TABLE orders ADD COLUMN IF NOT EXISTS payment_reference VARCHAR(100)"
                 )
             )
+            db.session.execute(
+                text(
+                    "ALTER TABLE users ADD COLUMN IF NOT EXISTS role VARCHAR(24) NOT NULL DEFAULT 'customer'"
+                )
+            )
             db.session.commit()
         except Exception:
             db.session.rollback()
@@ -78,6 +84,7 @@ def create_app(config_name: str | None = None) -> Flask:
     app.register_blueprint(docs_bp, url_prefix="/api")
     app.register_blueprint(auth_bp, url_prefix="/api/auth")
     app.register_blueprint(addresses_bp, url_prefix="/api/addresses")
+    app.register_blueprint(admin_bp, url_prefix="/api/admin")
     app.register_blueprint(catalog_bp, url_prefix="/api")
     app.register_blueprint(cart_bp, url_prefix="/api/cart")
     app.register_blueprint(orders_bp, url_prefix="/api/orders")

@@ -167,3 +167,51 @@ class ProductReview(db.Model):
             "isVerifiedPurchase": self.is_verified_purchase,
             "createdAt": self.created_at.isoformat(),
         }
+
+
+class PromoCode(db.Model):
+    __tablename__ = "promo_codes"
+
+    code = db.Column(db.String(40), primary_key=True)
+    discount_type = db.Column(db.String(16), nullable=False)  # percent | fixed
+    discount_value = db.Column(db.Integer, nullable=False)
+    min_subtotal = db.Column(db.Integer, default=0, nullable=False)
+    max_uses = db.Column(db.Integer, nullable=True)
+    uses_count = db.Column(db.Integer, default=0, nullable=False)
+    expires_at = db.Column(db.DateTime, nullable=True)
+    is_active = db.Column(db.Boolean, default=True, nullable=False)
+
+    def compute_discount(self, subtotal: float) -> tuple[bool, float, str]:
+        if not self.is_active:
+            return False, 0, "This promo code is inactive."
+        if self.expires_at:
+            exp = self.expires_at
+            if exp.tzinfo is None:
+                exp = exp.replace(tzinfo=timezone.utc)
+            if datetime.now(timezone.utc) > exp:
+                return False, 0, "This promo code has expired."
+        if self.max_uses is not None and self.uses_count >= self.max_uses:
+            return False, 0, "This promo code has reached its usage limit."
+        if subtotal < self.min_subtotal:
+            return (
+                False,
+                0,
+                f"{self.code} requires a minimum subtotal of ₦{self.min_subtotal:,}.",
+            )
+        if self.discount_type == "percent":
+            discount = round(subtotal * (self.discount_value / 100.0), 2)
+            return True, discount, f"{self.discount_value}% discount applied!"
+        discount = float(self.discount_value)
+        return True, discount, f"₦{self.discount_value:,} discount applied!"
+
+    def to_dict(self) -> dict:
+        return {
+            "code": self.code,
+            "discountType": self.discount_type,
+            "discountValue": self.discount_value,
+            "minSubtotal": self.min_subtotal,
+            "maxUses": self.max_uses,
+            "usesCount": self.uses_count,
+            "expiresAt": self.expires_at.isoformat() if self.expires_at else None,
+            "isActive": self.is_active,
+        }
