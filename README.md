@@ -1,60 +1,110 @@
-# 🛍️ Shoply API
+# Shoply API — Nigerian E-Commerce Backend
 
-> Flask REST API backend for **Shoply** — a single-vendor mobile e-commerce application for the Nigerian market (NGN ₦).
+A Flask REST API powering the **Shoply** mobile app (`uchekingsley/shoply`), featuring JWT authentication, Nigerian phone normalization, forgot-password OTP flow, product catalog, verified reviews, server-side cart & promo validation, order management, Paystack payment verification & webhooks, and interactive Swagger / OpenAPI 3.0 documentation.
 
-Mobile App Repository: **[uchekingsley/shoply](https://github.com/uchekingsley/shoply)**
-
----
-
-## 🛠️ Tech Stack
-
-- **Framework:** Flask 3.1 (Application Factory + Blueprints)
-- **Database / ORM:** SQLAlchemy + Flask-Migrate (SQLite locally, PostgreSQL in production)
-- **Auth:** JWT (`Flask-JWT-Extended`) + `werkzeug.security` password hashing
-- **CORS:** `Flask-CORS`
+- **Production Base URL:** `https://shoply-api-7wre.onrender.com`
+- **Swagger UI:** `https://shoply-api-7wre.onrender.com/api/docs`
+- **OpenAPI Spec:** `https://shoply-api-7wre.onrender.com/api/openapi.json`
 
 ---
 
-## 🚀 Getting Started
+## 🛠 Tech Stack
 
-```bash
-# 1. Create and activate virtual environment
-python -m venv venv
-# Windows:
-.\venv\Scripts\activate
-# macOS/Linux:
-source venv/bin/activate
+- **Framework:** Flask `3.1` (Application Factory pattern in `app/__init__.py`)
+- **Database & ORM:** SQLAlchemy `2.1` + Flask-Migrate / Alembic + PostgreSQL (`psycopg 3`) / SQLite (dev)
+- **Authentication:** `Flask-JWT-Extended` (Bearer JWT) + Werkzeug password hashing
+- **Security & Rate Limiting:** `Flask-Limiter`, `Flask-CORS`, HMAC-SHA512 Paystack webhook verification
+- **Deployment:** Gunicorn on Render (`uchekingsley/shoply-api`)
 
-# 2. Install dependencies
+---
+
+## 📁 Project Structure
+
+```text
+backend/
+├── app/
+│   ├── __init__.py          # App factory, root route (/), JWT & JSON error handlers
+│   ├── config.py            # Environment configs (development, production)
+│   ├── extensions.py        # db, migrate, jwt, cors, limiter
+│   ├── models/              # User, DeliveryAddress, Category, Product, Review, Order, CartItem
+│   └── routes/
+│       ├── auth.py          # Register, Login, Me, Update Profile, Forgot/Reset Password
+│       ├── catalog.py       # Products, Categories, Similar Products, Reviews
+│       ├── cart.py          # Cart CRUD, Guest Cart Merge, Promo Validation
+│       ├── orders.py        # Order Creation, Listing, Detail, Cancel Order
+│       ├── payments.py      # Paystack Initialize, Server Verify, HMAC Webhook
+│       ├── addresses.py     # Nigerian Delivery Address CRUD
+│       ├── wishlist.py      # Wishlist Toggle & Listing
+│       ├── docs.py          # OpenAPI 3.0 JSON & Swagger UI (/api/docs)
+│       └── health.py        # Health Check (/api/health)
+├── run.py                   # Entry point
+├── seed.py                  # Database seeder (categories, products, demo data)
+└── requirements.txt
+```
+
+---
+
+## 🔌 API Endpoints Overview
+
+| Group | Method | Endpoint | Auth | Description |
+| :--- | :--- | :--- | :--- | :--- |
+| **Root** | `GET` | `/` | Public | Service status & links to `/api/health` and `/api/docs` |
+| **Health** | `GET` | `/api/health` | Public | API & database health check |
+| **Docs** | `GET` | `/api/docs` | Public | Interactive Swagger UI |
+| **Docs** | `GET` | `/api/openapi.json` | Public | OpenAPI 3.0.3 JSON specification |
+| **Auth** | `POST` | `/api/auth/register` | Public | Register with `firstName`/`lastName`, email/phone & password |
+| **Auth** | `POST` | `/api/auth/login` | Public | Sign in with email or Nigerian phone number |
+| **Auth** | `GET` | `/api/auth/me` | JWT | Get authenticated user profile |
+| **Auth** | `PATCH` | `/api/auth/me` | JWT | Update `firstName`, `lastName`, `email`, `phoneNumber` |
+| **Auth** | `POST` | `/api/auth/forgot-password` | Public | Generate 6-digit password reset code (rate-limited) |
+| **Auth** | `POST` | `/api/auth/verify-reset-code` | Public | Validate 6-digit reset code |
+| **Auth** | `POST` | `/api/auth/reset-password` | Public | Set new password using verified code |
+| **Catalog** | `GET` | `/api/products` | Public | List products with search & category filters |
+| **Catalog** | `GET` | `/api/products/<id>` | Public | Get product details |
+| **Catalog** | `GET` | `/api/products/<id>/similar` | Public | Same-category + top-rated fallback suggestions |
+| **Reviews** | `GET` | `/api/products/<id>/reviews` | Public | List product reviews |
+| **Reviews** | `POST` | `/api/products/<id>/reviews` | JWT | Submit a rating & review |
+| **Cart** | `GET` | `/api/cart` | JWT | Fetch persisted cart |
+| **Cart** | `POST` | `/api/cart/merge` | JWT | Merge guest cart items after sign-in |
+| **Cart** | `PATCH` | `/api/cart/<item_id>` | JWT | Update cart item quantity |
+| **Cart** | `DELETE` | `/api/cart/<item_id>` | JWT | Remove item from cart |
+| **Cart** | `POST` | `/api/cart/validate-promo` | Public | Validate promo codes (`SHOPLY10`, `NAIJA5000`, `FREESHIP`) |
+| **Orders** | `GET` | `/api/orders` | JWT | List user orders (paginated) |
+| **Orders** | `POST` | `/api/orders` | JWT | Create order & compute Naira totals/delivery fee |
+| **Orders** | `PATCH` | `/api/orders/<id>/cancel` | JWT | Cancel a `Processing` order |
+| **Payments** | `POST` | `/api/payments/initialize` | JWT | Initialize Paystack transaction in kobo (`total * 100`) |
+| **Payments** | `GET` | `/api/payments/verify/<ref>` | JWT | Verify Paystack transaction server-to-server |
+| **Payments** | `POST` | `/api/payments/webhook` | HMAC | Idempotent Paystack `charge.success` webhook |
+| **Addresses** | `GET/POST` | `/api/addresses` | JWT | List or create Nigerian delivery addresses |
+| **Wishlist** | `GET/POST` | `/api/wishlist` | JWT | List or toggle wishlist items |
+
+---
+
+## 🔒 Paystack Security Architecture
+
+- `PAYSTACK_SECRET_KEY` is stored **only** on the backend (never in the mobile app).
+- All amounts are computed server-side from the `Order` record and converted to **kobo** (`order.total * 100`).
+- Payment confirmation requires independent server verification (`GET /transaction/verify/{reference}`) or a valid `x-paystack-signature` HMAC-SHA512 webhook, with idempotency checks (`order.payment_status != "paid"`).
+
+---
+
+## 🚀 Local Development
+
+```powershell
+cd backend
+python -m venv .venv
+.\.venv\Scripts\Activate.ps1
 pip install -r requirements.txt
-
-# 3. Seed the database (7 categories, 14 products, 19 variations, demo user)
 python seed.py
-
-# 4. Run the development server
 python run.py
 ```
 
-Server runs at `http://0.0.0.0:5000` (accessible from physical phones on the same Wi-Fi).
+### Environment Variables (`.env` / Render)
 
----
-
-## 📡 API Endpoints
-
-| Method | Endpoint | Auth | Description |
-| :--- | :--- | :--- | :--- |
-| `GET` | `/api/health` | No | Health check |
-| `POST` | `/api/auth/register` | No | Register account & issue JWT |
-| `POST` | `/api/auth/login` | No | Login with email/phone & password |
-| `GET` | `/api/auth/me` | JWT | Current user profile |
-| `GET` | `/api/categories` | No | List all categories |
-| `GET` | `/api/products` | No | List/search/filter/sort products |
-| `GET` | `/api/products/<id>` | No | Product details & variations |
-| `GET/POST` | `/api/addresses` | JWT | List or add Nigerian delivery addresses |
-| `PATCH` | `/api/addresses/<id>/default` | JWT | Set default delivery address |
-| `DELETE` | `/api/addresses/<id>` | JWT | Delete delivery address |
-| `GET` | `/api/cart` | JWT | Get persisted cart |
-| `POST` | `/api/cart/merge` | JWT | Merge guest cart on login |
-| `GET/POST` | `/api/orders` | JWT | List orders or place transactional order |
-| `GET` | `/api/orders/<id>` | JWT | Order tracking & receipt |
-
+| Variable | Required | Description |
+| :--- | :--- | :--- |
+| `FLASK_ENV` | Yes | `development` or `production` |
+| `SECRET_KEY` | Prod | Flask session/signing secret |
+| `JWT_SECRET_KEY` | Prod | JWT signing secret |
+| `DATABASE_URL` | Prod | PostgreSQL connection string |
+| `PAYSTACK_SECRET_KEY` | Yes | Paystack `sk_test_...` or `sk_live_...` key |
