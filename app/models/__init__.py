@@ -1,5 +1,6 @@
 from app.models.catalog import Banner, Category, Product, ProductVariation
 from app.models.order import (
+    AuditLog,
     CartItemModel,
     Notification,
     Order,
@@ -24,5 +25,6 @@ __all__ = [
     "WishlistItem",
     "ProductReview",
     "PromoCode",
+    "AuditLog",
 ]
 

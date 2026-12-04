@@ -241,3 +241,30 @@ class Notification(db.Model):
             "isRead": self.is_read,
             "createdAt": self.created_at.isoformat(),
         }
+
+
+class AuditLog(db.Model):
+    __tablename__ = "audit_logs"
+
+    id = db.Column(db.String(64), primary_key=True)
+    admin_id = db.Column(db.String(64), nullable=False, index=True)
+    admin_email = db.Column(db.String(160), nullable=True)
+    action = db.Column(db.String(64), nullable=False)
+    target_type = db.Column(db.String(64), nullable=False)
+    target_id = db.Column(db.String(64), nullable=True)
+    details = db.Column(db.JSON, nullable=True)
+    created_at = db.Column(
+        db.DateTime, default=lambda: datetime.now(timezone.utc), nullable=False
+    )
+
+    def to_dict(self) -> dict:
+        return {
+            "id": self.id,
+            "adminId": self.admin_id,
+            "adminEmail": self.admin_email,
+            "action": self.action,
+            "targetType": self.target_type,
+            "targetId": self.target_id,
+            "details": self.details,
+            "createdAt": self.created_at.isoformat(),
+        }

@@ -510,6 +510,14 @@ OPENAPI_SPEC = {
                 "responses": {"200": {"description": "Presigned uploadUrl and publicUrl"}},
             }
         },
+        "/api/admin/audit-logs": {
+            "get": {
+                "tags": ["Admin"],
+                "summary": "List recent sensitive admin audit logs",
+                "security": [{"BearerAuth": []}],
+                "responses": {"200": {"description": "Audit logs list"}},
+            }
+        },
     },
 }
 

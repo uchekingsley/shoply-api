@@ -225,3 +225,8 @@ def test_catalog_cart_and_server_side_order_pricing(client):
     assert order["subtotal"] == 30000
     assert order["total"] >= 30000
 
+    # Verify admin audit log recorded product creation
+    logs_res = client.get("/api/admin/audit-logs", headers=admin_headers)
+    assert logs_res.status_code == 200
+    assert any(log["action"] == "product.created" for log in logs_res.get_json()["auditLogs"])
+

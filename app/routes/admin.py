@@ -5,7 +5,7 @@ from flask import Blueprint, jsonify, request
 from flask_jwt_extended import get_jwt_identity, jwt_required
 
 from app.extensions import db
-from app.models import Banner, Category, Order, Product, ProductVariation, PromoCode, User
+from app.models import AuditLog, Banner, Category, Order, Product, ProductVariation, PromoCode, User
 from app.routes.notifications import create_user_notification
 from app.routes.orders import expire_stale_pending_orders
 
@@ -33,6 +33,28 @@ def admin_required(fn):
         return fn(*args, **kwargs)
 
     return wrapper
+
+
+def _log_admin_action(
+    action: str,
+    target_type: str,
+    target_id: str | None = None,
+    details: dict | None = None,
+) -> None:
+    """Record a sensitive admin action in the audit_logs table."""
+    admin_id = get_jwt_identity()
+    admin_user = db.session.get(User, admin_id) if admin_id else None
+    db.session.add(
+        AuditLog(
+            id=f"aud-{uuid.uuid4().hex[:10]}",
+            admin_id=admin_id or "unknown",
+            admin_email=admin_user.email if admin_user else None,
+            action=action,
+            target_type=target_type,
+            target_id=target_id,
+            details=details,
+        )
+    )
 
 
 @admin_bp.get("/orders")
@@ -67,6 +89,7 @@ def admin_update_order_status(order_id: str):
         message=f"Your order {order.id} status is now {new_status}.",
         category="order",
     )
+    _log_admin_action("order.status_updated", "order", order.id, {"status": new_status})
     db.session.commit()
     return jsonify({"order": order.to_dict()}), 200
 
@@ -107,6 +130,7 @@ def admin_create_product():
         specifications=specs or None,
     )
     db.session.add(product)
+    _log_admin_action("product.created", "product", pid, {"name": product.name, "price": product.price})
     db.session.commit()
     return jsonify({"product": product.to_dict()}), 201
 
@@ -204,6 +228,7 @@ def admin_delete_product(product_id: str):
     if not product:
         return jsonify({"error": "Product not found."}), 404
     db.session.delete(product)
+    _log_admin_action("product.deleted", "product", product_id)
     db.session.commit()
     return jsonify({"deleted": True, "id": product_id}), 200
 
@@ -336,8 +361,17 @@ def admin_create_staff():
     )
     admin_user.set_password(password)
     db.session.add(admin_user)
+    _log_admin_action("staff.created", "user", admin_user.id, {"email": email})
     db.session.commit()
     return jsonify({"admin": admin_user.to_dict()}), 201
+
+
+@admin_bp.get("/audit-logs")
+@admin_required
+def admin_list_audit_logs():
+    """Return recent sensitive admin actions (newest first)."""
+    logs = AuditLog.query.order_by(AuditLog.created_at.desc()).limit(100).all()
+    return jsonify({"auditLogs": [log.to_dict() for log in logs]}), 200
 
 
 @admin_bp.get("/banners")
