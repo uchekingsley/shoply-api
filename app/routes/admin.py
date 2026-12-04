@@ -299,12 +299,14 @@ def admin_list_staff():
 def admin_create_staff():
     """Create a new admin account directly without using the mobile app."""
     data = request.get_json(silent=True) or {}
-    full_name = (data.get("fullName") or "").strip()
+    first_name = (data.get("firstName") or "").strip()
+    last_name = (data.get("lastName") or "").strip()
+    full_name = f"{first_name} {last_name}".strip() or (data.get("fullName") or "").strip()
     email = (data.get("email") or "").strip().lower()
     password = data.get("password") or ""
 
     if not full_name or not email:
-        return jsonify({"error": "Full name and email are required."}), 400
+        return jsonify({"error": "First name, last name, and email are required."}), 400
     if len(password) < 6:
         return jsonify({"error": "Password must be at least 6 characters."}), 400
     if User.query.filter_by(email=email).first():

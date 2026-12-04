@@ -20,7 +20,8 @@ def _register_and_token(client, email="test@shoply.ng", role="customer"):
     res = client.post(
         "/api/auth/register",
         json={
-            "fullName": "Chinedu Okafor",
+            "firstName": "Chinedu",
+            "lastName": "Okafor",
             "email": email,
             "password": "password123",
         },
@@ -119,7 +120,8 @@ def test_admin_banners_and_staff_flow(client):
         "/api/admin/staff",
         headers=headers,
         json={
-            "fullName": "Ops Manager",
+            "firstName": "Ops",
+            "lastName": "Manager",
             "email": "ops@shoply.ng",
             "password": "strongpassword",
         },

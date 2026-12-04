@@ -27,14 +27,16 @@ def register():
     """Register a new Shoply customer account and issue a JWT access token."""
     data = request.get_json(silent=True) or {}
 
-    full_name = (data.get("fullName") or "").strip()
+    first_name = (data.get("firstName") or "").strip()
+    last_name = (data.get("lastName") or "").strip()
+    full_name = f"{first_name} {last_name}".strip() or (data.get("fullName") or "").strip()
     email = (data.get("email") or "").strip().lower() or None
     raw_phone = (data.get("phoneNumber") or "").strip() or None
     phone = normalize_nigeria_phone(raw_phone) if raw_phone else None
     password = data.get("password") or ""
 
-    if not full_name:
-        return jsonify({"error": "Full name is required."}), 400
+    if not full_name or (not (first_name and last_name) and not data.get("fullName")):
+        return jsonify({"error": "First name and last name are required."}), 400
     if not email and not phone:
         return jsonify({"error": "Provide an email address or phone number."}), 400
     if email and not EMAIL_REGEX.match(email):

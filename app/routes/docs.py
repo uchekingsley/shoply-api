@@ -51,9 +51,10 @@ OPENAPI_SPEC = {
                         "application/json": {
                             "schema": {
                                 "type": "object",
-                                "required": ["fullName", "password"],
+                                "required": ["firstName", "lastName", "password"],
                                 "properties": {
-                                    "fullName": {"type": "string", "example": "Chinedu Okafor"},
+                                    "firstName": {"type": "string", "example": "Chinedu"},
+                                    "lastName": {"type": "string", "example": "Okafor"},
                                     "email": {"type": "string", "example": "chinedu@example.com"},
                                     "phoneNumber": {"type": "string", "example": "+2348012345678"},
                                     "password": {"type": "string", "example": "secret123"},
