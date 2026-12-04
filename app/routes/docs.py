@@ -51,10 +51,8 @@ OPENAPI_SPEC = {
                         "application/json": {
                             "schema": {
                                 "type": "object",
-                                "required": ["password"],
+                                "required": ["fullName", "password"],
                                 "properties": {
-                                    "firstName": {"type": "string", "example": "Chinedu"},
-                                    "lastName": {"type": "string", "example": "Okafor"},
                                     "fullName": {"type": "string", "example": "Chinedu Okafor"},
                                     "email": {"type": "string", "example": "chinedu@example.com"},
                                     "phoneNumber": {"type": "string", "example": "+2348012345678"},
@@ -340,6 +338,175 @@ OPENAPI_SPEC = {
                 "summary": "Initialize Paystack payment",
                 "security": [{"BearerAuth": []}],
                 "responses": {"200": {"description": "Paystack authorization URL"}},
+            }
+        },
+        "/api/banners": {
+            "get": {
+                "tags": ["Catalog"],
+                "summary": "List active storefront banners for the mobile app",
+                "responses": {"200": {"description": "Array of active banners"}},
+            }
+        },
+        "/api/notifications": {
+            "get": {
+                "tags": ["Notifications"],
+                "summary": "List authenticated user notifications and unread count",
+                "security": [{"BearerAuth": []}],
+                "responses": {"200": {"description": "Notifications list + unreadCount"}},
+            }
+        },
+        "/api/admin/analytics": {
+            "get": {
+                "tags": ["Admin"],
+                "summary": "Get revenue, order status breakdown, and low-stock count",
+                "security": [{"BearerAuth": []}],
+                "responses": {"200": {"description": "Analytics summary"}, "403": {"description": "Admin required"}},
+            }
+        },
+        "/api/admin/orders": {
+            "get": {
+                "tags": ["Admin"],
+                "summary": "List all customer orders (newest first)",
+                "security": [{"BearerAuth": []}],
+                "responses": {"200": {"description": "Orders list"}},
+            }
+        },
+        "/api/admin/orders/{orderId}/status": {
+            "patch": {
+                "tags": ["Admin"],
+                "summary": "Update order fulfillment status and notify customer",
+                "security": [{"BearerAuth": []}],
+                "parameters": [{"name": "orderId", "in": "path", "required": True, "schema": {"type": "string"}}],
+                "responses": {"200": {"description": "Updated order"}},
+            }
+        },
+        "/api/admin/orders/expire-stale": {
+            "post": {
+                "tags": ["Admin"],
+                "summary": "Expire unpaid pending orders older than 30 minutes",
+                "security": [{"BearerAuth": []}],
+                "responses": {"200": {"description": "Expired order count"}},
+            }
+        },
+        "/api/admin/products": {
+            "post": {
+                "tags": ["Admin"],
+                "summary": "Create a new catalog product",
+                "security": [{"BearerAuth": []}],
+                "responses": {"201": {"description": "Created product"}},
+            }
+        },
+        "/api/admin/products/{productId}": {
+            "patch": {
+                "tags": ["Admin"],
+                "summary": "Update product fields",
+                "security": [{"BearerAuth": []}],
+                "parameters": [{"name": "productId", "in": "path", "required": True, "schema": {"type": "string"}}],
+                "responses": {"200": {"description": "Updated product"}},
+            },
+            "delete": {
+                "tags": ["Admin"],
+                "summary": "Delete a product",
+                "security": [{"BearerAuth": []}],
+                "parameters": [{"name": "productId", "in": "path", "required": True, "schema": {"type": "string"}}],
+                "responses": {"200": {"description": "Deleted confirmation"}},
+            },
+        },
+        "/api/admin/products/{productId}/stock": {
+            "patch": {
+                "tags": ["Admin"],
+                "summary": "Update variation stock quantity",
+                "security": [{"BearerAuth": []}],
+                "parameters": [{"name": "productId", "in": "path", "required": True, "schema": {"type": "string"}}],
+                "responses": {"200": {"description": "Updated stock"}},
+            }
+        },
+        "/api/admin/categories": {
+            "get": {
+                "tags": ["Admin"],
+                "summary": "List all categories",
+                "security": [{"BearerAuth": []}],
+                "responses": {"200": {"description": "Categories list"}},
+            },
+            "post": {
+                "tags": ["Admin"],
+                "summary": "Create a new category",
+                "security": [{"BearerAuth": []}],
+                "responses": {"201": {"description": "Created category"}},
+            },
+        },
+        "/api/admin/customers": {
+            "get": {
+                "tags": ["Admin"],
+                "summary": "List registered customers",
+                "security": [{"BearerAuth": []}],
+                "responses": {"200": {"description": "Customers list"}},
+            }
+        },
+        "/api/admin/promos": {
+            "get": {
+                "tags": ["Admin"],
+                "summary": "List all promo codes",
+                "security": [{"BearerAuth": []}],
+                "responses": {"200": {"description": "Promo codes list"}},
+            },
+            "post": {
+                "tags": ["Admin"],
+                "summary": "Create or update a promo code",
+                "security": [{"BearerAuth": []}],
+                "responses": {"201": {"description": "Saved promo code"}},
+            },
+        },
+        "/api/admin/banners": {
+            "get": {
+                "tags": ["Admin"],
+                "summary": "List all storefront banners",
+                "security": [{"BearerAuth": []}],
+                "responses": {"200": {"description": "Banners list"}},
+            },
+            "post": {
+                "tags": ["Admin"],
+                "summary": "Create a new storefront banner",
+                "security": [{"BearerAuth": []}],
+                "responses": {"201": {"description": "Created banner"}},
+            },
+        },
+        "/api/admin/banners/{bannerId}": {
+            "patch": {
+                "tags": ["Admin"],
+                "summary": "Update or toggle a banner",
+                "security": [{"BearerAuth": []}],
+                "parameters": [{"name": "bannerId", "in": "path", "required": True, "schema": {"type": "string"}}],
+                "responses": {"200": {"description": "Updated banner"}},
+            },
+            "delete": {
+                "tags": ["Admin"],
+                "summary": "Delete a banner",
+                "security": [{"BearerAuth": []}],
+                "parameters": [{"name": "bannerId", "in": "path", "required": True, "schema": {"type": "string"}}],
+                "responses": {"200": {"description": "Deleted confirmation"}},
+            },
+        },
+        "/api/admin/staff": {
+            "get": {
+                "tags": ["Admin"],
+                "summary": "List all admin accounts",
+                "security": [{"BearerAuth": []}],
+                "responses": {"200": {"description": "Staff list"}},
+            },
+            "post": {
+                "tags": ["Admin"],
+                "summary": "Create a new admin account directly",
+                "security": [{"BearerAuth": []}],
+                "responses": {"201": {"description": "Created admin account"}},
+            },
+        },
+        "/api/admin/uploads/presign": {
+            "post": {
+                "tags": ["Admin"],
+                "summary": "Generate an S3 presigned upload URL",
+                "security": [{"BearerAuth": []}],
+                "responses": {"200": {"description": "Presigned uploadUrl and publicUrl"}},
             }
         },
     },
