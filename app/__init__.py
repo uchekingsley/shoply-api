@@ -13,6 +13,7 @@ from app.routes import (
     catalog_bp,
     docs_bp,
     health_bp,
+    notifications_bp,
     orders_bp,
     payments_bp,
     wishlist_bp,
@@ -88,6 +89,7 @@ def create_app(config_name: str | None = None) -> Flask:
     app.register_blueprint(catalog_bp, url_prefix="/api")
     app.register_blueprint(cart_bp, url_prefix="/api/cart")
     app.register_blueprint(orders_bp, url_prefix="/api/orders")
+    app.register_blueprint(notifications_bp, url_prefix="/api/notifications")
     app.register_blueprint(payments_bp, url_prefix="/api/payments")
     app.register_blueprint(wishlist_bp, url_prefix="/api/wishlist")
 

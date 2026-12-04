@@ -1,10 +1,12 @@
 from functools import wraps
+import os
 import uuid
 from flask import Blueprint, jsonify, request
 from flask_jwt_extended import get_jwt_identity, jwt_required
 
 from app.extensions import db
-from app.models import Order, Product, ProductVariation, PromoCode, User
+from app.models import Category, Order, Product, ProductVariation, PromoCode, User
+from app.routes.notifications import create_user_notification
 from app.routes.orders import expire_stale_pending_orders
 
 admin_bp = Blueprint("admin", __name__)
@@ -59,6 +61,12 @@ def admin_update_order_status(order_id: str):
 
     order.status = new_status
     order.timeline_step = STATUS_TO_STEP[new_status]
+    create_user_notification(
+        user_id=order.user_id,
+        title=f"Order {order.id} {new_status}",
+        message=f"Your order {order.id} status is now {new_status}.",
+        category="order",
+    )
     db.session.commit()
     return jsonify({"order": order.to_dict()}), 200
 
@@ -154,3 +162,126 @@ def admin_create_promo():
     promo.is_active = bool(data.get("isActive", True))
     db.session.commit()
     return jsonify({"promo": promo.to_dict()}), 201
+
+
+@admin_bp.patch("/products/<product_id>")
+@admin_required
+def admin_update_product(product_id: str):
+    """Update product fields."""
+    product = db.session.get(Product, product_id)
+    if not product:
+        return jsonify({"error": "Product not found."}), 404
+
+    data = request.get_json(silent=True) or {}
+    if "name" in data:
+        product.name = data["name"].strip()
+    if "price" in data:
+        product.price = int(data["price"])
+    if "originalPrice" in data:
+        product.original_price = int(data["originalPrice"]) if data["originalPrice"] else None
+    if "description" in data:
+        product.description = data["description"].strip()
+    if "images" in data:
+        product.images = data["images"]
+    if "brand" in data:
+        product.brand = data["brand"]
+    db.session.commit()
+    return jsonify({"product": product.to_dict()}), 200
+
+
+@admin_bp.delete("/products/<product_id>")
+@admin_required
+def admin_delete_product(product_id: str):
+    """Delete a product from the catalog."""
+    product = db.session.get(Product, product_id)
+    if not product:
+        return jsonify({"error": "Product not found."}), 404
+    db.session.delete(product)
+    db.session.commit()
+    return jsonify({"deleted": True, "id": product_id}), 200
+
+
+@admin_bp.get("/categories")
+@admin_required
+def admin_list_categories():
+    """List all categories."""
+    cats = Category.query.all()
+    return jsonify({"categories": [c.to_dict() for c in cats]}), 200
+
+
+@admin_bp.post("/categories")
+@admin_required
+def admin_create_category():
+    """Create a new product category."""
+    data = request.get_json(silent=True) or {}
+    name = (data.get("name") or "").strip()
+    if not name:
+        return jsonify({"error": "Category name is required."}), 400
+    cid = data.get("id") or f"cat-{uuid.uuid4().hex[:6]}"
+    slug = (data.get("slug") or name.lower().replace(" ", "-")).strip()
+    cat = Category(
+        id=cid,
+        name=name,
+        slug=slug,
+        icon_name=data.get("iconName"),
+        image=data.get("image"),
+    )
+    db.session.add(cat)
+    db.session.commit()
+    return jsonify({"category": cat.to_dict()}), 201
+
+
+@admin_bp.get("/customers")
+@admin_required
+def admin_list_customers():
+    """List registered customers."""
+    users = User.query.order_by(User.created_at.desc()).limit(100).all()
+    return jsonify({"customers": [u.to_dict() for u in users]}), 200
+
+
+@admin_bp.get("/analytics")
+@admin_required
+def admin_analytics():
+    """Return revenue, order counts, and low-stock summary for the admin dashboard."""
+    orders = Order.query.all()
+    total_revenue = sum(o.total for o in orders if o.payment_status == "paid")
+    by_status = {}
+    for o in orders:
+        by_status[o.status] = by_status.get(o.status, 0) + 1
+    low_stock = ProductVariation.query.filter(ProductVariation.stock <= 5).all()
+    return jsonify({
+        "totalRevenue": total_revenue,
+        "totalOrders": len(orders),
+        "ordersByStatus": by_status,
+        "lowStockCount": len(low_stock),
+    }), 200
+
+
+@admin_bp.post("/uploads/presign")
+@admin_required
+def admin_presign_upload():
+    """Generate an S3 presigned PUT URL for product/asset uploads."""
+    bucket = os.getenv("S3_BUCKET_NAME", "").strip()
+    region = os.getenv("AWS_REGION", "us-east-1").strip()
+    if not bucket:
+        return jsonify({"error": "S3_BUCKET_NAME is not configured on server."}), 500
+
+    data = request.get_json(silent=True) or {}
+    filename = (data.get("filename") or f"{uuid.uuid4().hex}.jpg").strip()
+    content_type = (data.get("contentType") or "image/jpeg").strip()
+    key = f"products/{uuid.uuid4().hex}-{filename}"
+
+    try:
+        import boto3
+    except ImportError:
+        return jsonify({"error": "boto3 is not installed on server."}), 500
+
+    s3 = boto3.client("s3", region_name=region)
+    upload_url = s3.generate_presigned_url(
+        "put_object",
+        Params={"Bucket": bucket, "Key": key, "ContentType": content_type},
+        ExpiresIn=300,
+    )
+    public_url = f"https://{bucket}.s3.{region}.amazonaws.com/{key}"
+    return jsonify({"uploadUrl": upload_url, "publicUrl": public_url, "key": key}), 200
+

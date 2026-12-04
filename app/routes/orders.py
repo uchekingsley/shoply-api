@@ -260,3 +260,20 @@ def cancel_order(order_id: str):
     order.status = "Cancelled"
     db.session.commit()
     return jsonify({"order": order.to_dict()}), 200
+
+
+@orders_bp.post("/<order_id>/return")
+@jwt_required()
+def request_order_return(order_id: str):
+    """Allow a customer to request a return/refund on a Delivered order."""
+    user_id = get_jwt_identity()
+    order = Order.query.filter_by(id=order_id, user_id=user_id).first()
+    if not order:
+        return jsonify({"error": "Order not found."}), 404
+
+    if order.status != "Delivered":
+        return jsonify({"error": "Only Delivered orders are eligible for a return request."}), 400
+
+    order.status = "Return Requested"
+    db.session.commit()
+    return jsonify({"order": order.to_dict()}), 200

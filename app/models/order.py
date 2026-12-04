@@ -215,3 +215,29 @@ class PromoCode(db.Model):
             "expiresAt": self.expires_at.isoformat() if self.expires_at else None,
             "isActive": self.is_active,
         }
+
+
+class Notification(db.Model):
+    __tablename__ = "notifications"
+
+    id = db.Column(db.String(64), primary_key=True)
+    user_id = db.Column(
+        db.String(64), db.ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    title = db.Column(db.String(160), nullable=False)
+    message = db.Column(db.Text, nullable=False)
+    category = db.Column(db.String(32), default="order", nullable=False)  # order | promo | system
+    is_read = db.Column(db.Boolean, default=False, nullable=False)
+    created_at = db.Column(
+        db.DateTime, default=lambda: datetime.now(timezone.utc), nullable=False
+    )
+
+    def to_dict(self) -> dict:
+        return {
+            "id": self.id,
+            "title": self.title,
+            "message": self.message,
+            "category": self.category,
+            "isRead": self.is_read,
+            "createdAt": self.created_at.isoformat(),
+        }
