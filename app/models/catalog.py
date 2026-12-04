@@ -126,10 +126,12 @@ class Banner(db.Model):
         return {
             "id": self.id,
             "title": self.title,
-            "subtitle": self.subtitle,
+            "subtitle": self.subtitle or "",
             "badge": self.badge,
+            "tag": self.badge or "Featured",
             "imageUrl": self.image_url,
             "targetRoute": self.target_route,
+            "targetCategory": self.target_route,
             "isActive": self.is_active,
             "sortOrder": self.sort_order,
         }

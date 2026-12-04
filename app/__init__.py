@@ -43,7 +43,12 @@ def create_app(config_name: str | None = None) -> Flask:
     db.init_app(app)
     migrate.init_app(app, db)
     jwt.init_app(app)
-    cors.init_app(app, resources={r"/api/*": {"origins": "*"}})
+    raw_origins = os.getenv(
+        "ALLOWED_ORIGINS",
+        "https://uchekingsley.github.io,http://localhost:5173,http://localhost:8081,http://localhost:19006",
+    )
+    allowed_origins = [o.strip() for o in raw_origins.split(",") if o.strip()]
+    cors.init_app(app, resources={r"/api/*": {"origins": allowed_origins}})
     limiter.init_app(app)
 
     # Import models so SQLAlchemy and Flask-Migrate register all tables
