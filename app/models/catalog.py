@@ -109,3 +109,28 @@ class ProductVariation(db.Model):
             "isAvailable": self.is_available and self.stock > 0,
         }
 
+
+class Banner(db.Model):
+    __tablename__ = "banners"
+
+    id = db.Column(db.String(64), primary_key=True)
+    title = db.Column(db.String(160), nullable=False)
+    subtitle = db.Column(db.String(255), nullable=True)
+    badge = db.Column(db.String(60), nullable=True)
+    image_url = db.Column(db.String(500), nullable=False)
+    target_route = db.Column(db.String(160), default="products", nullable=False)
+    is_active = db.Column(db.Boolean, default=True, nullable=False)
+    sort_order = db.Column(db.Integer, default=0, nullable=False)
+
+    def to_dict(self) -> dict:
+        return {
+            "id": self.id,
+            "title": self.title,
+            "subtitle": self.subtitle,
+            "badge": self.badge,
+            "imageUrl": self.image_url,
+            "targetRoute": self.target_route,
+            "isActive": self.is_active,
+            "sortOrder": self.sort_order,
+        }
+

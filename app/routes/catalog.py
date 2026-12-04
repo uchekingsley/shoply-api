@@ -4,9 +4,20 @@ from flask_jwt_extended import get_jwt_identity, jwt_required
 from sqlalchemy import or_
 
 from app.extensions import db
-from app.models import Category, Order, OrderItem, Product, ProductReview, User
+from app.models import Banner, Category, Order, OrderItem, Product, ProductReview, User
 
 catalog_bp = Blueprint("catalog", __name__)
+
+
+@catalog_bp.get("/banners")
+def list_active_banners():
+    """Return active storefront banners ordered by sort_order."""
+    banners = (
+        Banner.query.filter_by(is_active=True)
+        .order_by(Banner.sort_order.asc())
+        .all()
+    )
+    return jsonify({"banners": [b.to_dict() for b in banners]}), 200
 
 
 @catalog_bp.get("/categories")

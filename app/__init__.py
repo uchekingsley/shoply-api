@@ -71,6 +71,30 @@ def create_app(config_name: str | None = None) -> Flask:
         except Exception:
             db.session.rollback()
 
+        # Bootstrap initial admin if ADMIN_EMAIL & ADMIN_PASSWORD are configured
+        admin_email = (os.getenv("ADMIN_EMAIL") or "").strip().lower()
+        admin_password = os.getenv("ADMIN_PASSWORD") or ""
+        admin_name = (os.getenv("ADMIN_NAME") or "Shoply Admin").strip()
+        if admin_email and len(admin_password) >= 6:
+            try:
+                from app.models import User
+                existing = User.query.filter_by(email=admin_email).first()
+                if not existing:
+                    admin_user = User(
+                        id=f"usr-{os.urandom(5).hex()}",
+                        full_name=admin_name,
+                        email=admin_email,
+                        role="admin",
+                    )
+                    admin_user.set_password(admin_password)
+                    db.session.add(admin_user)
+                    db.session.commit()
+                elif existing.role != "admin":
+                    existing.role = "admin"
+                    db.session.commit()
+            except Exception:
+                db.session.rollback()
+
     # 2. Register Blueprints under /api
     @app.get("/")
     def root_index():
@@ -112,6 +136,36 @@ def create_app(config_name: str | None = None) -> Flask:
     @app.errorhandler(500)
     def internal_error(_err):
         return jsonify({"error": "An unexpected server error occurred"}), 500
+
+    @app.cli.command("create-admin")
+    def create_admin_cmd():
+        """Create or promote an admin user interactively."""
+        import click
+        from app.models import User
+
+        email = click.prompt("Admin email").strip().lower()
+        name = click.prompt("Full name", default="Shoply Admin").strip()
+        password = click.prompt("Password (min 6 chars)", hide_input=True)
+        if len(password) < 6:
+            click.echo("Password must be at least 6 characters.")
+            return
+
+        user = User.query.filter_by(email=email).first()
+        if user:
+            user.role = "admin"
+            user.set_password(password)
+            click.echo(f"Promoted existing user {email} to admin.")
+        else:
+            user = User(
+                id=f"usr-{os.urandom(5).hex()}",
+                full_name=name,
+                email=email,
+                role="admin",
+            )
+            user.set_password(password)
+            db.session.add(user)
+            click.echo(f"Created new admin account: {email}")
+        db.session.commit()
 
     return app
 

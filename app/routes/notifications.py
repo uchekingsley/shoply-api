@@ -60,3 +60,4 @@ def mark_all_notifications_read():
     Notification.query.filter_by(user_id=user_id, is_read=False).update({"is_read": True})
     db.session.commit()
     return jsonify({"updated": True}), 200
+

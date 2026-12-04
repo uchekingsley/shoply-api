@@ -5,7 +5,7 @@ from flask import Blueprint, jsonify, request
 from flask_jwt_extended import get_jwt_identity, jwt_required
 
 from app.extensions import db
-from app.models import Category, Order, Product, ProductVariation, PromoCode, User
+from app.models import Banner, Category, Order, Product, ProductVariation, PromoCode, User
 from app.routes.notifications import create_user_notification
 from app.routes.orders import expire_stale_pending_orders
 
@@ -284,4 +284,113 @@ def admin_presign_upload():
     )
     public_url = f"https://{bucket}.s3.{region}.amazonaws.com/{key}"
     return jsonify({"uploadUrl": upload_url, "publicUrl": public_url, "key": key}), 200
+
+
+@admin_bp.get("/staff")
+@admin_required
+def admin_list_staff():
+    """List all administrator accounts."""
+    admins = User.query.filter_by(role="admin").order_by(User.created_at.desc()).all()
+    return jsonify({"staff": [u.to_dict() for u in admins]}), 200
+
+
+@admin_bp.post("/staff")
+@admin_required
+def admin_create_staff():
+    """Create a new admin account directly without using the mobile app."""
+    data = request.get_json(silent=True) or {}
+    full_name = (data.get("fullName") or "").strip()
+    email = (data.get("email") or "").strip().lower()
+    password = data.get("password") or ""
+
+    if not full_name or not email:
+        return jsonify({"error": "Full name and email are required."}), 400
+    if len(password) < 6:
+        return jsonify({"error": "Password must be at least 6 characters."}), 400
+    if User.query.filter_by(email=email).first():
+        return jsonify({"error": "An account with this email already exists."}), 409
+
+    admin_user = User(
+        id=f"usr-{uuid.uuid4().hex[:10]}",
+        full_name=full_name,
+        email=email,
+        role="admin",
+    )
+    admin_user.set_password(password)
+    db.session.add(admin_user)
+    db.session.commit()
+    return jsonify({"admin": admin_user.to_dict()}), 201
+
+
+@admin_bp.get("/banners")
+@admin_required
+def admin_list_banners():
+    """List all storefront banners."""
+    banners = Banner.query.order_by(Banner.sort_order.asc()).all()
+    return jsonify({"banners": [b.to_dict() for b in banners]}), 200
+
+
+@admin_bp.post("/banners")
+@admin_required
+def admin_create_banner():
+    """Create a new storefront banner."""
+    data = request.get_json(silent=True) or {}
+    title = (data.get("title") or "").strip()
+    image_url = (data.get("imageUrl") or "").strip()
+    if not title or not image_url:
+        return jsonify({"error": "Title and imageUrl are required."}), 400
+
+    banner = Banner(
+        id=data.get("id") or f"ban-{uuid.uuid4().hex[:8]}",
+        title=title,
+        subtitle=(data.get("subtitle") or "").strip() or None,
+        badge=(data.get("badge") or "").strip() or None,
+        image_url=image_url,
+        target_route=(data.get("targetRoute") or "products").strip(),
+        is_active=bool(data.get("isActive", True)),
+        sort_order=int(data.get("sortOrder") or 0),
+    )
+    db.session.add(banner)
+    db.session.commit()
+    return jsonify({"banner": banner.to_dict()}), 201
+
+
+@admin_bp.patch("/banners/<banner_id>")
+@admin_required
+def admin_update_banner(banner_id: str):
+    """Update or toggle a banner."""
+    banner = db.session.get(Banner, banner_id)
+    if not banner:
+        return jsonify({"error": "Banner not found."}), 404
+
+    data = request.get_json(silent=True) or {}
+    if "title" in data:
+        banner.title = data["title"].strip()
+    if "subtitle" in data:
+        banner.subtitle = (data["subtitle"] or "").strip() or None
+    if "badge" in data:
+        banner.badge = (data["badge"] or "").strip() or None
+    if "imageUrl" in data:
+        banner.image_url = data["imageUrl"].strip()
+    if "targetRoute" in data:
+        banner.target_route = data["targetRoute"].strip()
+    if "isActive" in data:
+        banner.is_active = bool(data["isActive"])
+    if "sortOrder" in data:
+        banner.sort_order = int(data["sortOrder"])
+
+    db.session.commit()
+    return jsonify({"banner": banner.to_dict()}), 200
+
+
+@admin_bp.delete("/banners/<banner_id>")
+@admin_required
+def admin_delete_banner(banner_id: str):
+    """Delete a storefront banner."""
+    banner = db.session.get(Banner, banner_id)
+    if not banner:
+        return jsonify({"error": "Banner not found."}), 404
+    db.session.delete(banner)
+    db.session.commit()
+    return jsonify({"deleted": True, "id": banner_id}), 200
 

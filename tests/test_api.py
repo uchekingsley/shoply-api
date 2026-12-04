@@ -20,8 +20,7 @@ def _register_and_token(client, email="test@shoply.ng", role="customer"):
     res = client.post(
         "/api/auth/register",
         json={
-            "firstName": "Chinedu",
-            "lastName": "Okafor",
+            "fullName": "Chinedu Okafor",
             "email": email,
             "password": "password123",
         },
@@ -77,3 +76,61 @@ def test_admin_permissions_and_notifications(client):
     )
     assert notif_res.status_code == 200
     assert notif_res.get_json()["unreadCount"] == 0
+
+
+def test_admin_banners_and_staff_flow(client):
+    admin_token = _register_and_token(client, email="owner@shoply.ng", role="admin")
+    headers = {"Authorization": f"Bearer {admin_token}"}
+
+    # 1. Create a banner and verify public /api/banners returns it
+    ban_res = client.post(
+        "/api/admin/banners",
+        headers=headers,
+        json={
+            "title": "Lagos Flash Sale",
+            "subtitle": "Up to 25% off",
+            "badge": "FLASH",
+            "imageUrl": "https://example.com/banner.jpg",
+            "targetRoute": "/products",
+        },
+    )
+    assert ban_res.status_code == 201
+    banner_id = ban_res.get_json()["banner"]["id"]
+
+    pub_banners = client.get("/api/banners")
+    assert pub_banners.status_code == 200
+    assert len(pub_banners.get_json()["banners"]) == 1
+
+    # Pause banner -> no longer in public active list
+    patch_res = client.patch(
+        f"/api/admin/banners/{banner_id}",
+        headers=headers,
+        json={"isActive": False},
+    )
+    assert patch_res.status_code == 200
+    assert len(client.get("/api/banners").get_json()["banners"]) == 0
+
+    # Delete banner
+    del_res = client.delete(f"/api/admin/banners/{banner_id}", headers=headers)
+    assert del_res.status_code == 200
+
+    # 2. Create a staff admin directly and log in with it
+    staff_res = client.post(
+        "/api/admin/staff",
+        headers=headers,
+        json={
+            "fullName": "Ops Manager",
+            "email": "ops@shoply.ng",
+            "password": "strongpassword",
+        },
+    )
+    assert staff_res.status_code == 201
+    assert staff_res.get_json()["admin"]["role"] == "admin"
+
+    login_res = client.post(
+        "/api/auth/login",
+        json={"identifier": "ops@shoply.ng", "password": "strongpassword"},
+    )
+    assert login_res.status_code == 200
+    assert login_res.get_json()["user"]["role"] == "admin"
+
