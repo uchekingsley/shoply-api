@@ -6,7 +6,7 @@ import requests
 from flask import Blueprint, jsonify, request
 from flask_jwt_extended import get_jwt_identity, jwt_required
 
-from app.extensions import db
+from app.extensions import db, limiter
 from app.models import Order, User
 
 payments_bp = Blueprint("payments", __name__)
@@ -17,6 +17,7 @@ PAYSTACK_VERIFY_URL = "https://api.paystack.co/transaction/verify"
 
 @payments_bp.post("/initialize")
 @jwt_required()
+@limiter.limit("10 per minute")
 def initialize_payment():
     """
     Step 1: Initialize a Paystack transaction for an existing pending Order.
@@ -93,6 +94,7 @@ def initialize_payment():
 
 @payments_bp.get("/verify/<reference>")
 @jwt_required()
+@limiter.limit("20 per minute")
 def verify_payment(reference: str):
     """
     Step 2a: Verify a Paystack transaction server-to-server.

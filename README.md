@@ -3,6 +3,7 @@
 A Flask REST API powering the **Shoply** mobile app (`uchekingsley/shoply`), featuring JWT authentication, Nigerian phone normalization, forgot-password OTP flow, product catalog, verified reviews, server-side cart & promo validation, order management, Paystack payment verification & webhooks, and interactive Swagger / OpenAPI 3.0 documentation.
 
 - **Production Base URL:** `https://shoply-api-7wre.onrender.com`
+- **Admin Dashboard:** `https://uchekingsley.github.io/shoply-admin/` (`uchekingsley/shoply-admin`)
 - **Swagger UI:** `https://shoply-api-7wre.onrender.com/api/docs`
 - **OpenAPI Spec:** `https://shoply-api-7wre.onrender.com/api/openapi.json`
 
@@ -29,9 +30,11 @@ backend/
 │   ├── models/              # User, DeliveryAddress, Category, Product, Review, Order, CartItem
 │   └── routes/
 │       ├── auth.py          # Register, Login, Me, Update Profile, Forgot/Reset Password
-│       ├── catalog.py       # Products, Categories, Similar Products, Reviews
+│       ├── admin.py         # Admin RBAC: Orders, Products, Stock, Banners, Promos, Staff
+│       ├── catalog.py       # Products, Categories, Banners, Similar Products, Reviews
 │       ├── cart.py          # Cart CRUD, Guest Cart Merge, Promo Validation
 │       ├── orders.py        # Order Creation, Listing, Detail, Cancel Order
+│       ├── notifications.py # In-app customer notifications
 │       ├── payments.py      # Paystack Initialize, Server Verify, HMAC Webhook
 │       ├── addresses.py     # Nigerian Delivery Address CRUD
 │       ├── wishlist.py      # Wishlist Toggle & Listing
@@ -85,6 +88,32 @@ backend/
 | **Wishlist** | `GET` | `/api/wishlist` | JWT | List wishlist items |
 | **Wishlist** | `POST` | `/api/wishlist/<product_id>` | JWT | Add a product to wishlist |
 | **Wishlist** | `DELETE` | `/api/wishlist/<product_id>` | JWT | Remove a product from wishlist |
+| **Notifications** | `GET` | `/api/notifications` | JWT | List user notifications & unread count |
+| **Admin** | `GET` | `/api/admin/analytics` | Admin | Revenue, order status counts & low-stock summary |
+| **Admin** | `GET / PATCH` | `/api/admin/orders`, `/api/admin/orders/<id>/status` | Admin | List orders & update fulfillment status |
+| **Admin** | `POST / PATCH / DELETE` | `/api/admin/products`, `/api/admin/products/<id>` | Admin | Catalog CRUD & variation stock updates |
+| **Admin** | `GET / POST / PATCH / DELETE` | `/api/admin/banners`, `/api/admin/banners/<id>` | Admin | Manage home carousel banners |
+| **Admin** | `GET / POST` | `/api/admin/categories`, `/api/admin/promos`, `/api/admin/staff` | Admin | Manage categories, promos & admin accounts |
+| **Admin** | `POST` | `/api/admin/uploads/presign` | Admin | Generate validated S3 presigned image upload URL |
+
+### Example Response (`GET /api/health`)
+
+```json
+{
+  "status": "ok",
+  "service": "shoply-api",
+  "market": "Nigeria",
+  "currency": "NGN"
+}
+```
+
+---
+
+## 🛡️ Authentication & Role-Based Access Control (RBAC)
+
+- **Customer vs. Admin:** All `/api/admin/*` routes use `@admin_required`, verifying both a valid JWT Bearer token and `user.role == "admin"` (returning `403` for customer tokens).
+- **Rate Limiting:** `Flask-Limiter` protects `/api/auth/*` and `/api/payments/*` (`initialize` and `verify`) against brute-force and abuse.
+- **Upload Validation:** `/api/admin/uploads/presign` restricts `contentType` to `image/jpeg`, `image/png`, and `image/webp`.
 
 ---
 
@@ -116,3 +145,14 @@ python run.py
 | `JWT_SECRET_KEY` | Prod | JWT signing secret |
 | `DATABASE_URL` | Prod | PostgreSQL connection string |
 | `PAYSTACK_SECRET_KEY` | Yes | Paystack `sk_test_...` or `sk_live_...` key |
+| `ADMIN_EMAIL` | Optional | Bootstraps initial admin account on startup |
+| `ADMIN_PASSWORD` | Optional | Password for bootstrapped admin (min 6 chars) |
+| `ALLOWED_ORIGINS` | Prod | Comma-separated CORS origins (e.g. GitHub Pages URL) |
+| `S3_BUCKET_NAME` | Optional | AWS S3 bucket for admin presigned image uploads |
+
+### Running Automated Tests
+
+```powershell
+cd backend
+pytest -v
+```

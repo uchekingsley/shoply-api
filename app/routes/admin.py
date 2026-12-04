@@ -90,6 +90,11 @@ def admin_create_product():
         return jsonify({"error": f"Missing fields: {', '.join(missing)}"}), 400
 
     pid = data.get("id") or f"prod-{uuid.uuid4().hex[:8]}"
+    brand = (data.get("brand") or "").strip()
+    specs = dict(data.get("specifications") or {})
+    if brand:
+        specs.setdefault("Brand", brand)
+
     product = Product(
         id=pid,
         name=data["name"].strip(),
@@ -99,7 +104,7 @@ def admin_create_product():
         original_price=int(data["originalPrice"]) if data.get("originalPrice") else None,
         description=(data.get("description") or "").strip(),
         images=data.get("images") or [],
-        brand=(data.get("brand") or "").strip() or None,
+        specifications=specs or None,
     )
     db.session.add(product)
     db.session.commit()
@@ -183,8 +188,10 @@ def admin_update_product(product_id: str):
         product.description = data["description"].strip()
     if "images" in data:
         product.images = data["images"]
-    if "brand" in data:
-        product.brand = data["brand"]
+    if "brand" in data and data["brand"]:
+        specs = dict(product.specifications or {})
+        specs["Brand"] = str(data["brand"]).strip()
+        product.specifications = specs
     db.session.commit()
     return jsonify({"product": product.to_dict()}), 200
 
@@ -257,18 +264,27 @@ def admin_analytics():
     }), 200
 
 
+ALLOWED_IMAGE_TYPES = {"image/jpeg", "image/png", "image/webp"}
+
+
 @admin_bp.post("/uploads/presign")
 @admin_required
 def admin_presign_upload():
     """Generate an S3 presigned PUT URL for product/asset uploads."""
+    data = request.get_json(silent=True) or {}
+    raw_name = os.path.basename((data.get("filename") or f"{uuid.uuid4().hex}.jpg").strip())
+    filename = raw_name.replace(" ", "-") or f"{uuid.uuid4().hex}.jpg"
+    content_type = (data.get("contentType") or "image/jpeg").strip().lower()
+    if content_type not in ALLOWED_IMAGE_TYPES:
+        return jsonify({
+            "error": "Unsupported file type. Allowed: image/jpeg, image/png, image/webp."
+        }), 400
+
     bucket = os.getenv("S3_BUCKET_NAME", "").strip()
     region = os.getenv("AWS_REGION", "us-east-1").strip()
     if not bucket:
         return jsonify({"error": "S3_BUCKET_NAME is not configured on server."}), 500
 
-    data = request.get_json(silent=True) or {}
-    filename = (data.get("filename") or f"{uuid.uuid4().hex}.jpg").strip()
-    content_type = (data.get("contentType") or "image/jpeg").strip()
     key = f"products/{uuid.uuid4().hex}-{filename}"
 
     try:

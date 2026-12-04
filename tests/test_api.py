@@ -136,3 +136,92 @@ def test_admin_banners_and_staff_flow(client):
     assert login_res.status_code == 200
     assert login_res.get_json()["user"]["role"] == "admin"
 
+
+def test_invalid_login_and_upload_validation(client):
+    _register_and_token(client, email="buyer@shoply.ng", role="customer")
+    bad_login = client.post(
+        "/api/auth/login",
+        json={"identifier": "buyer@shoply.ng", "password": "wrongpassword"},
+    )
+    assert bad_login.status_code == 401
+
+    admin_token = _register_and_token(client, email="secadmin@shoply.ng", role="admin")
+    bad_upload = client.post(
+        "/api/admin/uploads/presign",
+        headers={"Authorization": f"Bearer {admin_token}"},
+        json={"filename": "payload.exe", "contentType": "application/x-msdownload"},
+    )
+    assert bad_upload.status_code == 400
+
+
+def test_catalog_cart_and_server_side_order_pricing(client):
+    admin_token = _register_and_token(client, email="catadmin@shoply.ng", role="admin")
+    admin_headers = {"Authorization": f"Bearer {admin_token}"}
+
+    cat_res = client.post(
+        "/api/admin/categories",
+        headers=admin_headers,
+        json={"name": "Electronics"},
+    )
+    assert cat_res.status_code == 201
+    cat_id = cat_res.get_json()["category"]["id"]
+
+    prod_res = client.post(
+        "/api/admin/products",
+        headers=admin_headers,
+        json={
+            "name": "PowerBank 20000mAh",
+            "categoryId": cat_id,
+            "price": 15000,
+            "description": "Fast charging power bank",
+        },
+    )
+    assert prod_res.status_code == 201
+    product_id = prod_res.get_json()["product"]["id"]
+
+    # Public product retrieval
+    list_res = client.get("/api/products")
+    assert list_res.status_code == 200
+    assert len(list_res.get_json()["products"]) == 1
+
+    # Customer cart + address + order (attempting fake price injection)
+    cust_token = _register_and_token(client, email="shopper@shoply.ng", role="customer")
+    cust_headers = {"Authorization": f"Bearer {cust_token}"}
+
+    cart_res = client.post(
+        "/api/cart/merge",
+        headers=cust_headers,
+        json={"items": [{"productId": product_id, "quantity": 2}]},
+    )
+    assert cart_res.status_code == 200
+    assert len(cart_res.get_json()["items"]) == 1
+
+    addr_res = client.post(
+        "/api/addresses",
+        headers=cust_headers,
+        json={
+            "fullName": "Chinedu Okafor",
+            "phoneNumber": "08031234567",
+            "state": "Lagos",
+            "cityOrLGA": "Ikeja",
+            "streetAddress": "12 Allen Avenue",
+        },
+    )
+    assert addr_res.status_code == 201
+    address_id = addr_res.get_json()["address"]["id"]
+
+    order_res = client.post(
+        "/api/orders",
+        headers=cust_headers,
+        json={
+            "items": [{"productId": product_id, "quantity": 2}],
+            "addressId": address_id,
+            "paymentMethod": "card",
+            "total": 100,  # Tampered client total must be ignored by server
+        },
+    )
+    assert order_res.status_code == 201
+    order = order_res.get_json()["order"]
+    assert order["subtotal"] == 30000
+    assert order["total"] >= 30000
+

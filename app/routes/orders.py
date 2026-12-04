@@ -219,7 +219,7 @@ def create_order():
         discount=discount,
         delivery_fee=delivery_fee,
         total=total,
-        promo_code=promo_code if discount_percent > 0 else None,
+        promo_code=promo_code if discount > 0 else None,
         items=order_items,
     )
 
