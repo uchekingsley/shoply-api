@@ -96,3 +96,4 @@ class DeliveryAssignment(db.Model):
         if include_pin:
             data["deliveryPin"] = self.delivery_pin
         return data
+

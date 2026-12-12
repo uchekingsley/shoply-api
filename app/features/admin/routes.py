@@ -18,8 +18,8 @@ from app.models import (
     RiderProfile,
     User,
 )
-from app.routes.notifications import create_user_notification
-from app.routes.orders import expire_stale_pending_orders
+from app.features.notifications.routes import create_user_notification
+from app.features.orders.routes import expire_stale_pending_orders
 
 admin_bp = Blueprint("admin", __name__)
 

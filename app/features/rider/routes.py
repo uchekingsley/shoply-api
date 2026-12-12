@@ -6,8 +6,8 @@ from flask_jwt_extended import create_access_token, get_jwt_identity, jwt_requir
 
 from app.extensions import db, limiter
 from app.models import DeliveryAssignment, Order, RiderProfile, User
-from app.routes.auth import EMAIL_REGEX, PHONE_REGEX, normalize_nigeria_phone
-from app.routes.notifications import create_user_notification
+from app.features.auth.routes import EMAIL_REGEX, PHONE_REGEX, normalize_nigeria_phone
+from app.features.notifications.routes import create_user_notification
 
 rider_bp = Blueprint("rider", __name__)
 
@@ -279,3 +279,4 @@ def report_delivery_issue(delivery_id: str):
     delivery.issue_note = note
     db.session.commit()
     return jsonify({"delivery": delivery.to_dict(include_pin=False)}), 200
+

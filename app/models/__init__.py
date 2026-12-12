@@ -1,5 +1,6 @@
-from app.models.catalog import Banner, Category, Product, ProductVariation
-from app.models.order import (
+from app.features.auth.models import DeliveryAddress, User
+from app.features.catalog.models import Banner, Category, Product, ProductVariation
+from app.features.orders.models import (
     AuditLog,
     CartItemModel,
     Notification,
@@ -9,8 +10,7 @@ from app.models.order import (
     PromoCode,
     WishlistItem,
 )
-from app.models.user import DeliveryAddress, User
-from app.models.rider import DeliveryAssignment, RiderProfile
+from app.features.rider.models import DeliveryAssignment, RiderProfile
 
 __all__ = [
     "User",
@@ -30,4 +30,3 @@ __all__ = [
     "RiderProfile",
     "DeliveryAssignment",
 ]
-
