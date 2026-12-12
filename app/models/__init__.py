@@ -10,6 +10,7 @@ from app.models.order import (
     WishlistItem,
 )
 from app.models.user import DeliveryAddress, User
+from app.models.rider import DeliveryAssignment, RiderProfile
 
 __all__ = [
     "User",
@@ -26,5 +27,7 @@ __all__ = [
     "ProductReview",
     "PromoCode",
     "AuditLog",
+    "RiderProfile",
+    "DeliveryAssignment",
 ]
 

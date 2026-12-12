@@ -230,3 +230,114 @@ def test_catalog_cart_and_server_side_order_pricing(client):
     assert logs_res.status_code == 200
     assert any(log["action"] == "product.created" for log in logs_res.get_json()["auditLogs"])
 
+
+def test_rider_registration_dispatch_and_pin_completion(client):
+    # 1. Register rider (pending)
+    rid_res = client.post(
+        "/api/rider/register",
+        json={
+            "firstName": "Tunde",
+            "lastName": "Adebayo",
+            "email": "tunde.rider@shoply.ng",
+            "password": "password123",
+            "vehicleType": "motorcycle",
+            "plateNumber": "LAG-402-XY",
+        },
+    )
+    assert rid_res.status_code == 201
+    rider_id = rid_res.get_json()["user"]["id"]
+    rider_headers = {"Authorization": f"Bearer {rid_res.get_json()['accessToken']}"}
+
+    # Unapproved rider cannot go online
+    assert (
+        client.patch(
+            "/api/rider/availability",
+            headers=rider_headers,
+            json={"isOnline": True},
+        ).status_code
+        == 403
+    )
+
+    # 2. Admin approves rider
+    admin_token = _register_and_token(client, email="dispatch@shoply.ng", role="admin")
+    admin_headers = {"Authorization": f"Bearer {admin_token}"}
+    assert (
+        client.patch(
+            f"/api/admin/riders/{rider_id}/verification",
+            headers=admin_headers,
+            json={"status": "approved"},
+        ).status_code
+        == 200
+    )
+    assert (
+        client.patch(
+            "/api/rider/availability",
+            headers=rider_headers,
+            json={"isOnline": True},
+        ).status_code
+        == 200
+    )
+
+    # 3. Create order & assign rider
+    cat = client.post("/api/admin/categories", headers=admin_headers, json={"name": "Tech"}).get_json()["category"]
+    prod = client.post(
+        "/api/admin/products",
+        headers=admin_headers,
+        json={"name": "Earbuds", "categoryId": cat["id"], "price": 10000, "description": "ANC"},
+    ).get_json()["product"]
+    cust_headers = {"Authorization": f"Bearer {_register_and_token(client, email='custpin@shoply.ng')}"}
+    addr = client.post(
+        "/api/addresses",
+        headers=cust_headers,
+        json={
+            "fullName": "Customer One",
+            "phoneNumber": "08031234567",
+            "state": "Lagos",
+            "cityOrLGA": "Yaba",
+            "streetAddress": "10 Herbert Macaulay",
+        },
+    ).get_json()["address"]
+    order = client.post(
+        "/api/orders",
+        headers=cust_headers,
+        json={"items": [{"productId": prod["id"], "quantity": 1}], "addressId": addr["id"], "paymentMethod": "card"},
+    ).get_json()["order"]
+
+    assign_res = client.post(
+        f"/api/admin/orders/{order['id']}/assign-rider",
+        headers=admin_headers,
+        json={"riderId": rider_id, "riderFee": 2000},
+    )
+    assert assign_res.status_code == 201
+    delivery = assign_res.get_json()["delivery"]
+    pin = delivery["deliveryPin"]
+
+    # 4. Rider accepts, transitions to in_transit, fails wrong PIN, completes with real PIN
+    assert client.post(f"/api/rider/deliveries/{delivery['id']}/accept", headers=rider_headers).status_code == 200
+    assert (
+        client.patch(
+            f"/api/rider/deliveries/{delivery['id']}/status",
+            headers=rider_headers,
+            json={"status": "in_transit"},
+        ).status_code
+        == 200
+    )
+    assert (
+        client.post(
+            f"/api/rider/deliveries/{delivery['id']}/complete",
+            headers=rider_headers,
+            json={"pin": "0000" if pin != "0000" else "9999"},
+        ).status_code
+        == 400
+    )
+    comp_res = client.post(
+        f"/api/rider/deliveries/{delivery['id']}/complete",
+        headers=rider_headers,
+        json={"pin": pin},
+    )
+    assert comp_res.status_code == 200
+    assert comp_res.get_json()["delivery"]["status"] == "delivered"
+
+    me_res = client.get("/api/rider/me", headers=rider_headers)
+    assert me_res.get_json()["riderProfile"]["totalEarnings"] == 2000
+

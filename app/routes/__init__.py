@@ -8,6 +8,7 @@ from app.routes.health import health_bp
 from app.routes.notifications import notifications_bp
 from app.routes.orders import orders_bp
 from app.routes.payments import payments_bp
+from app.routes.rider import rider_bp
 from app.routes.wishlist import wishlist_bp
 
 __all__ = [
@@ -21,5 +22,6 @@ __all__ = [
     "orders_bp",
     "notifications_bp",
     "payments_bp",
+    "rider_bp",
     "wishlist_bp",
 ]

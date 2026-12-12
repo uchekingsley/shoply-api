@@ -16,6 +16,7 @@ from app.routes import (
     notifications_bp,
     orders_bp,
     payments_bp,
+    rider_bp,
     wishlist_bp,
 )
 
@@ -120,6 +121,7 @@ def create_app(config_name: str | None = None) -> Flask:
     app.register_blueprint(orders_bp, url_prefix="/api/orders")
     app.register_blueprint(notifications_bp, url_prefix="/api/notifications")
     app.register_blueprint(payments_bp, url_prefix="/api/payments")
+    app.register_blueprint(rider_bp, url_prefix="/api/rider")
     app.register_blueprint(wishlist_bp, url_prefix="/api/wishlist")
 
     # 3. Clean JWT & Global JSON Error Handlers (PRD Section 11.3)

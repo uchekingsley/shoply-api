@@ -1,11 +1,23 @@
 from functools import wraps
 import os
+import random
 import uuid
 from flask import Blueprint, jsonify, request
 from flask_jwt_extended import get_jwt_identity, jwt_required
 
 from app.extensions import db
-from app.models import AuditLog, Banner, Category, Order, Product, ProductVariation, PromoCode, User
+from app.models import (
+    AuditLog,
+    Banner,
+    Category,
+    DeliveryAssignment,
+    Order,
+    Product,
+    ProductVariation,
+    PromoCode,
+    RiderProfile,
+    User,
+)
 from app.routes.notifications import create_user_notification
 from app.routes.orders import expire_stale_pending_orders
 
@@ -372,6 +384,76 @@ def admin_list_audit_logs():
     """Return recent sensitive admin actions (newest first)."""
     logs = AuditLog.query.order_by(AuditLog.created_at.desc()).limit(100).all()
     return jsonify({"auditLogs": [log.to_dict() for log in logs]}), 200
+
+
+@admin_bp.get("/riders")
+@admin_required
+def admin_list_riders():
+    """List all registered riders and their verification/online status."""
+    profiles = RiderProfile.query.order_by(RiderProfile.created_at.desc()).all()
+    return jsonify({"riders": [p.to_dict() for p in profiles]}), 200
+
+
+@admin_bp.patch("/riders/<user_id>/verification")
+@admin_required
+def admin_verify_rider(user_id: str):
+    """Approve, reject, or suspend a rider account."""
+    profile = RiderProfile.query.filter_by(user_id=user_id).first()
+    if not profile:
+        return jsonify({"error": "Rider profile not found."}), 404
+
+    data = request.get_json(silent=True) or {}
+    status = (data.get("status") or "").strip().lower()
+    if status not in ("approved", "rejected", "suspended", "pending"):
+        return jsonify({
+            "error": "Invalid status. Choose from: approved, rejected, suspended, pending."
+        }), 400
+
+    profile.verification_status = status
+    if status != "approved":
+        profile.is_online = False
+    _log_admin_action("rider.verification_updated", "user", user_id, {"status": status})
+    db.session.commit()
+    return jsonify({"riderProfile": profile.to_dict()}), 200
+
+
+@admin_bp.post("/orders/<order_id>/assign-rider")
+@admin_required
+def admin_assign_rider(order_id: str):
+    """Assign an approved rider to an order and generate a 4-digit customer delivery PIN."""
+    order = db.session.get(Order, order_id)
+    if not order:
+        return jsonify({"error": "Order not found."}), 404
+
+    data = request.get_json(silent=True) or {}
+    rider_id = (data.get("riderId") or "").strip()
+    rider_fee = int(data.get("riderFee") or 1500)
+    if not rider_id:
+        return jsonify({"error": "riderId is required."}), 400
+
+    profile = RiderProfile.query.filter_by(user_id=rider_id).first()
+    if not profile or profile.verification_status != "approved":
+        return jsonify({"error": "Selected rider is not approved."}), 400
+
+    pin = f"{random.randint(1000, 9999)}"
+    assignment = DeliveryAssignment(
+        id=f"del-{uuid.uuid4().hex[:8]}",
+        order_id=order.id,
+        rider_id=rider_id,
+        status="assigned",
+        delivery_pin=pin,
+        rider_fee=rider_fee,
+    )
+    db.session.add(assignment)
+    create_user_notification(
+        user_id=order.user_id,
+        title=f"Rider Assigned for {order.id}",
+        message=f"Your delivery PIN is {pin}. Share it with your rider upon arrival.",
+        category="order",
+    )
+    _log_admin_action("order.rider_assigned", "order", order.id, {"riderId": rider_id})
+    db.session.commit()
+    return jsonify({"delivery": assignment.to_dict(include_pin=True)}), 201
 
 
 @admin_bp.get("/banners")
