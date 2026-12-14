@@ -156,3 +156,10 @@ python run.py
 cd backend
 pytest -v
 ```
+
+
+## Shoply Ecosystem
+- **Customer App (React Native / Expo):** [uchekingsley/shoply](https://github.com/uchekingsley/shoply)
+- **Rider App (React Native / Expo, Feature-Based):** [uchekingsley/shoply-rider](https://github.com/uchekingsley/shoply-rider)
+- **Backend API (Flask / PostgreSQL):** [uchekingsley/shoply-api](https://github.com/uchekingsley/shoply-api) — Live: `https://shoply-api-7wre.onrender.com`
+- **Admin Dashboard (React / Vite):** [uchekingsley/shoply-admin](https://github.com/uchekingsley/shoply-admin) — Live: `https://uchekingsley.github.io/shoply-admin/`
