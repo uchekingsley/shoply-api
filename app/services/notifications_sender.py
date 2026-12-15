@@ -64,3 +64,37 @@ def send_otp_sms(phone_number: str, code: str) -> bool:
         logger.exception("Failed to send OTP SMS via Termii.")
         return False
 
+
+def send_expo_push(
+    expo_push_token: str | None,
+    title: str,
+    body: str,
+    data: dict | None = None,
+) -> bool:
+    """Send a push notification via Expo Push API when a valid Expo push token is registered."""
+    token = (expo_push_token or "").strip()
+    if not token or not (
+        token.startswith("ExponentPushToken[") or token.startswith("ExpoPushToken[")
+    ):
+        return False
+
+    try:
+        resp = requests.post(
+            "https://exp.host/--/api/v2/push/send",
+            headers={"Content-Type": "application/json"},
+            json={
+                "to": token,
+                "sound": "default",
+                "title": title,
+                "body": body,
+                "data": data or {},
+                "priority": "high",
+            },
+            timeout=8,
+        )
+        return resp.ok
+    except requests.RequestException:
+        logger.exception("Failed to send Expo push notification.")
+        return False
+
+

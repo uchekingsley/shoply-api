@@ -73,6 +73,42 @@ def create_app(config_name: str | None = None) -> Flask:
                     "ALTER TABLE users ADD COLUMN IF NOT EXISTS role VARCHAR(24) NOT NULL DEFAULT 'customer'"
                 )
             )
+            db.session.execute(
+                text(
+                    "ALTER TABLE rider_profiles ADD COLUMN IF NOT EXISTS expo_push_token VARCHAR(200)"
+                )
+            )
+            db.session.execute(
+                text(
+                    "ALTER TABLE delivery_assignments ADD COLUMN IF NOT EXISTS pin_attempts INTEGER NOT NULL DEFAULT 0"
+                )
+            )
+            db.session.execute(
+                text(
+                    "ALTER TABLE delivery_assignments ADD COLUMN IF NOT EXISTS expires_at TIMESTAMP"
+                )
+            )
+            db.session.execute(
+                text(
+                    "ALTER TABLE delivery_assignments ADD COLUMN IF NOT EXISTS picked_up_at TIMESTAMP"
+                )
+            )
+            db.session.execute(
+                text(
+                    "ALTER TABLE delivery_assignments ADD COLUMN IF NOT EXISTS in_transit_at TIMESTAMP"
+                )
+            )
+            for stmt in (
+                "ALTER TABLE rider_profiles ADD COLUMN IF NOT EXISTS id_document_path VARCHAR(255)",
+                "ALTER TABLE rider_profiles ADD COLUMN IF NOT EXISTS drivers_license_path VARCHAR(255)",
+                "ALTER TABLE rider_profiles ADD COLUMN IF NOT EXISTS vehicle_insurance_path VARCHAR(255)",
+                "ALTER TABLE rider_profiles ADD COLUMN IF NOT EXISTS selfie_path VARCHAR(255)",
+                "ALTER TABLE rider_profiles ADD COLUMN IF NOT EXISTS rejection_reason TEXT",
+                "ALTER TABLE rider_profiles ADD COLUMN IF NOT EXISTS kyc_submitted_at TIMESTAMP",
+                "ALTER TABLE delivery_assignments ADD COLUMN IF NOT EXISTS pod_photo_path VARCHAR(255)",
+                "ALTER TABLE rider_profiles ADD COLUMN IF NOT EXISTS wallet_balance INTEGER NOT NULL DEFAULT 0",
+            ):
+                db.session.execute(text(stmt))
             db.session.commit()
         except Exception:
             db.session.rollback()

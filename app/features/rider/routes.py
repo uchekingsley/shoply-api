@@ -1,15 +1,52 @@
 from datetime import datetime, timezone
 from functools import wraps
+import math
 import uuid
 from flask import Blueprint, jsonify, request
 from flask_jwt_extended import create_access_token, get_jwt_identity, jwt_required
 
 from app.extensions import db, limiter
-from app.models import DeliveryAssignment, Order, RiderProfile, User
+from app.models import (
+    DeliveryAssignment,
+    Order,
+    RiderBankAccount,
+    RiderPayout,
+    RiderProfile,
+    RiderSupportTicket,
+    RiderTransaction,
+    User,
+)
 from app.features.auth.routes import EMAIL_REGEX, PHONE_REGEX, normalize_nigeria_phone
 from app.features.notifications.routes import create_user_notification
+from app.services.paystack_transfers import (
+    create_transfer_recipient,
+    initiate_transfer,
+    list_nigerian_banks,
+    resolve_bank_account,
+)
+from app.services.supabase_storage import create_signed_upload_url
 
 rider_bp = Blueprint("rider", __name__)
+
+ALLOWED_VEHICLE_TYPES = {"motorcycle", "bicycle", "car", "van"}
+ALLOWED_STATUS_TRANSITIONS = {
+    "accepted": {"picked_up", "in_transit"},
+    "picked_up": {"in_transit"},
+}
+MAX_PIN_ATTEMPTS = 5
+
+
+def _is_owned_storage_path(user_id: str, path: str | None) -> bool:
+    if not path:
+        return False
+    clean = path.strip()
+    return clean.startswith(f"{user_id}/") and ".." not in clean
+
+
+def _ensure_utc(dt: datetime | None) -> datetime | None:
+    if dt is None:
+        return None
+    return dt if dt.tzinfo is not None else dt.replace(tzinfo=timezone.utc)
 
 
 def rider_required(fn):
@@ -52,6 +89,10 @@ def register_rider():
         return jsonify({"error": "Please enter a valid Nigerian phone number."}), 400
     if len(password) < 6:
         return jsonify({"error": "Password must be at least 6 characters."}), 400
+    if vehicle_type not in ALLOWED_VEHICLE_TYPES:
+        return jsonify({
+            "error": "Invalid vehicleType. Choose from: motorcycle, bicycle, car, van."
+        }), 400
 
     if email and User.query.filter_by(email=email).first():
         return jsonify({"error": "An account with this email already exists."}), 409
@@ -130,14 +171,110 @@ def update_location():
         return jsonify({"error": "Rider profile not found."}), 404
 
     data = request.get_json(silent=True) or {}
-    lat = data.get("lat")
-    lng = data.get("lng")
-    if lat is None or lng is None:
+    raw_lat = data.get("lat")
+    raw_lng = data.get("lng")
+    if raw_lat is None or raw_lng is None:
         return jsonify({"error": "lat and lng are required."}), 400
 
-    profile.current_lat = float(lat)
-    profile.current_lng = float(lng)
+    try:
+        lat = float(raw_lat)
+        lng = float(raw_lng)
+    except (TypeError, ValueError):
+        return jsonify({"error": "lat and lng must be valid numbers."}), 400
+
+    if (
+        not math.isfinite(lat)
+        or not math.isfinite(lng)
+        or not (-90.0 <= lat <= 90.0)
+        or not (-180.0 <= lng <= 180.0)
+    ):
+        return jsonify({"error": "lat must be between -90 and 90 and lng between -180 and 180."}), 400
+
+    profile.current_lat = lat
+    profile.current_lng = lng
     profile.last_location_at = datetime.now(timezone.utc)
+    db.session.commit()
+    return jsonify({"riderProfile": profile.to_dict()}), 200
+
+
+@rider_bp.post("/device-token")
+@rider_required
+def register_device_token():
+    """Register or update the rider's Expo push notification token."""
+    user_id = get_jwt_identity()
+    profile = RiderProfile.query.filter_by(user_id=user_id).first()
+    if not profile:
+        return jsonify({"error": "Rider profile not found."}), 404
+
+    data = request.get_json(silent=True) or {}
+    token = (data.get("expoPushToken") or "").strip()
+    if not token or len(token) > 200:
+        return jsonify({"error": "Valid expoPushToken is required."}), 400
+
+    profile.expo_push_token = token
+    db.session.commit()
+    return jsonify({"message": "Device token registered.", "expoPushToken": token}), 200
+
+
+@rider_bp.post("/uploads/sign")
+@limiter.limit("20 per minute")
+@rider_required
+def sign_rider_upload():
+    """Generate a Supabase Storage signed upload URL for rider KYC or POD images."""
+    user_id = get_jwt_identity()
+    data = request.get_json(silent=True) or {}
+    purpose = (data.get("purpose") or "kyc").strip().lower()
+    doc_type = (data.get("docType") or "doc").strip().lower()
+    content_type = (data.get("contentType") or "").strip().lower()
+
+    try:
+        signed = create_signed_upload_url(
+            purpose=purpose,
+            owner_id=user_id,
+            doc_type=doc_type,
+            content_type=content_type,
+        )
+        return jsonify(signed), 200
+    except ValueError as exc:
+        return jsonify({"error": str(exc)}), 400
+    except RuntimeError as exc:
+        return jsonify({"error": str(exc)}), 503
+
+
+@rider_bp.patch("/kyc")
+@rider_required
+def submit_rider_kyc():
+    """Save uploaded Supabase Storage KYC document paths and mark application pending review."""
+    user_id = get_jwt_identity()
+    profile = RiderProfile.query.filter_by(user_id=user_id).first()
+    if not profile:
+        return jsonify({"error": "Rider profile not found."}), 404
+
+    data = request.get_json(silent=True) or {}
+    field_map = {
+        "idDocumentPath": "id_document_path",
+        "driversLicensePath": "drivers_license_path",
+        "vehicleInsurancePath": "vehicle_insurance_path",
+        "selfiePath": "selfie_path",
+    }
+
+    updated = False
+    for json_key, attr_name in field_map.items():
+        raw_val = data.get(json_key)
+        if raw_val is not None:
+            val = str(raw_val).strip()
+            if val and not _is_owned_storage_path(user_id, val):
+                return jsonify({"error": f"Invalid storage path for {json_key}."}), 400
+            setattr(profile, attr_name, val or None)
+            updated = True
+
+    if not updated:
+        return jsonify({"error": "At least one KYC document path is required."}), 400
+
+    profile.kyc_submitted_at = datetime.now(timezone.utc)
+    profile.verification_status = "pending"
+    profile.rejection_reason = None
+    profile.is_online = False
     db.session.commit()
     return jsonify({"riderProfile": profile.to_dict()}), 200
 
@@ -156,6 +293,17 @@ def list_rider_deliveries():
     return jsonify({"deliveries": [d.to_dict(include_pin=False) for d in deliveries]}), 200
 
 
+@rider_bp.get("/deliveries/<delivery_id>")
+@rider_required
+def get_rider_delivery(delivery_id: str):
+    """Fetch a single delivery assignment belonging to the authenticated rider."""
+    user_id = get_jwt_identity()
+    delivery = DeliveryAssignment.query.filter_by(id=delivery_id, rider_id=user_id).first()
+    if not delivery:
+        return jsonify({"error": "Delivery assignment not found."}), 404
+    return jsonify({"delivery": delivery.to_dict(include_pin=False)}), 200
+
+
 @rider_bp.post("/deliveries/<delivery_id>/accept")
 @rider_required
 def accept_delivery(delivery_id: str):
@@ -166,6 +314,10 @@ def accept_delivery(delivery_id: str):
         return jsonify({"error": "Delivery assignment not found."}), 404
     if delivery.status != "assigned":
         return jsonify({"error": f"Cannot accept delivery in '{delivery.status}' state."}), 400
+
+    expires_at = _ensure_utc(delivery.expires_at)
+    if expires_at and datetime.now(timezone.utc) > expires_at:
+        return jsonify({"error": "Delivery assignment offer has expired."}), 400
 
     delivery.status = "accepted"
     delivery.accepted_at = datetime.now(timezone.utc)
@@ -192,7 +344,7 @@ def reject_delivery(delivery_id: str):
 @rider_bp.patch("/deliveries/<delivery_id>/status")
 @rider_required
 def update_delivery_status(delivery_id: str):
-    """Advance delivery to picked_up or in_transit (completion requires PIN)."""
+    """Advance delivery along valid state transitions (completion requires PIN)."""
     user_id = get_jwt_identity()
     delivery = DeliveryAssignment.query.filter_by(id=delivery_id, rider_id=user_id).first()
     if not delivery:
@@ -205,7 +357,19 @@ def update_delivery_status(delivery_id: str):
             "error": "Allowed statuses here: picked_up, in_transit. Use /complete with PIN to finish."
         }), 400
 
+    allowed_next = ALLOWED_STATUS_TRANSITIONS.get(delivery.status, set())
+    if new_status not in allowed_next:
+        return jsonify({
+            "error": f"Cannot transition delivery from '{delivery.status}' to '{new_status}'."
+        }), 400
+
+    now = datetime.now(timezone.utc)
     delivery.status = new_status
+    if new_status == "picked_up":
+        delivery.picked_up_at = now
+    elif new_status == "in_transit":
+        delivery.in_transit_at = now
+
     if delivery.order:
         if new_status == "picked_up":
             delivery.order.status = "Shipped"
@@ -225,6 +389,7 @@ def update_delivery_status(delivery_id: str):
 
 
 @rider_bp.post("/deliveries/<delivery_id>/complete")
+@limiter.limit("10 per minute")
 @rider_required
 def complete_delivery(delivery_id: str):
     """Verify the customer's 4-digit delivery PIN and mark the delivery completed."""
@@ -234,18 +399,60 @@ def complete_delivery(delivery_id: str):
         return jsonify({"error": "Delivery assignment not found."}), 404
     if delivery.status == "delivered":
         return jsonify({"error": "Delivery is already completed."}), 400
+    if delivery.status not in ("picked_up", "in_transit"):
+        return jsonify({
+            "error": f"Cannot complete delivery in '{delivery.status}' state."
+        }), 400
+    if delivery.pin_attempts >= MAX_PIN_ATTEMPTS:
+        return jsonify({
+            "error": "Delivery PIN locked after too many failed attempts. Contact dispatch."
+        }), 423
 
     data = request.get_json(silent=True) or {}
     pin = (data.get("pin") or "").strip()
+    pod_path = (data.get("podPhotoPath") or "").strip() or None
+    if pod_path and not _is_owned_storage_path(user_id, pod_path):
+        return jsonify({"error": "Invalid proof-of-delivery storage path."}), 400
+
     if not pin or pin != delivery.delivery_pin:
-        return jsonify({"error": "Invalid customer delivery PIN."}), 400
+        delivery.pin_attempts += 1
+        db.session.commit()
+        if delivery.pin_attempts >= MAX_PIN_ATTEMPTS:
+            return jsonify({
+                "error": "Delivery PIN locked after too many failed attempts. Contact dispatch."
+            }), 423
+        remaining = MAX_PIN_ATTEMPTS - delivery.pin_attempts
+        return jsonify({
+            "error": f"Invalid customer delivery PIN. {remaining} attempt(s) remaining."
+        }), 400
 
     delivery.status = "delivered"
     delivery.delivered_at = datetime.now(timezone.utc)
+    if pod_path:
+        delivery.pod_photo_path = pod_path
 
-    profile = RiderProfile.query.filter_by(user_id=user_id).first()
+    profile = (
+        db.session.query(RiderProfile)
+        .filter_by(user_id=user_id)
+        .with_for_update()
+        .first()
+    )
     if profile:
         profile.total_earnings += delivery.rider_fee
+        profile.wallet_balance += delivery.rider_fee
+        db.session.add(
+            RiderTransaction(
+                id=f"rtx-{uuid.uuid4().hex[:10]}",
+                rider_id=user_id,
+                type="earning",
+                amount=delivery.rider_fee,
+                balance_after=profile.wallet_balance,
+                title=f"Delivery #{delivery.order_id[:8].upper()}",
+                reference=delivery.id,
+                delivery_id=delivery.id,
+                status="completed",
+            )
+        )
 
     if delivery.order:
         delivery.order.status = "Delivered"
@@ -269,6 +476,10 @@ def report_delivery_issue(delivery_id: str):
     delivery = DeliveryAssignment.query.filter_by(id=delivery_id, rider_id=user_id).first()
     if not delivery:
         return jsonify({"error": "Delivery assignment not found."}), 404
+    if delivery.status in ("delivered", "rejected"):
+        return jsonify({
+            "error": f"Cannot report an issue on a '{delivery.status}' delivery."
+        }), 400
 
     data = request.get_json(silent=True) or {}
     note = (data.get("note") or "").strip()
@@ -279,4 +490,262 @@ def report_delivery_issue(delivery_id: str):
     delivery.issue_note = note
     db.session.commit()
     return jsonify({"delivery": delivery.to_dict(include_pin=False)}), 200
+
+
+@rider_bp.get("/wallet")
+@rider_required
+def get_rider_wallet():
+    """Return the rider's available balance, lifetime earnings, and immutable ledger."""
+    user_id = get_jwt_identity()
+    profile = RiderProfile.query.filter_by(user_id=user_id).first()
+    if not profile:
+        return jsonify({"error": "Rider profile not found."}), 404
+
+    txs = (
+        RiderTransaction.query.filter_by(rider_id=user_id)
+        .order_by(RiderTransaction.created_at.desc())
+        .limit(50)
+        .all()
+    )
+    payouts = (
+        RiderPayout.query.filter_by(rider_id=user_id)
+        .order_by(RiderPayout.created_at.desc())
+        .limit(20)
+        .all()
+    )
+    return jsonify({
+        "walletBalance": profile.wallet_balance,
+        "totalEarnings": profile.total_earnings,
+        "transactions": [t.to_dict() for t in txs],
+        "payouts": [p.to_dict() for p in payouts],
+    }), 200
+
+
+@rider_bp.get("/banks/list")
+@rider_required
+def list_supported_banks():
+    """Return supported Nigerian banks for rider payouts."""
+    return jsonify({"banks": list_nigerian_banks()}), 200
+
+
+@rider_bp.get("/banks")
+@rider_required
+def list_rider_banks():
+    """List saved payout bank accounts for the authenticated rider."""
+    user_id = get_jwt_identity()
+    accounts = (
+        RiderBankAccount.query.filter_by(rider_id=user_id)
+        .order_by(RiderBankAccount.created_at.desc())
+        .all()
+    )
+    return jsonify({"bankAccounts": [a.to_dict() for a in accounts]}), 200
+
+
+@rider_bp.post("/banks")
+@rider_required
+def add_rider_bank():
+    """Verify and save a Nigerian bank account as a Paystack transfer recipient."""
+    user_id = get_jwt_identity()
+    data = request.get_json(silent=True) or {}
+    bank_code = (data.get("bankCode") or "").strip()
+    bank_name = (data.get("bankName") or "").strip()
+    account_number = (data.get("accountNumber") or "").strip()
+    account_name = (data.get("accountName") or "").strip()
+
+    if not bank_code or not bank_name:
+        return jsonify({"error": "bankCode and bankName are required."}), 400
+    if len(account_number) != 10 or not account_number.isdigit():
+        return jsonify({"error": "Account number must be 10 digits."}), 400
+
+    try:
+        resolved_name = resolve_bank_account(account_number, bank_code)
+        final_name = resolved_name or account_name
+        if not final_name:
+            return jsonify({"error": "accountName is required."}), 400
+        recipient_code = create_transfer_recipient(
+            name=final_name,
+            account_number=account_number,
+            bank_code=bank_code,
+        )
+    except ValueError as exc:
+        return jsonify({"error": str(exc)}), 400
+    except RuntimeError as exc:
+        return jsonify({"error": str(exc)}), 502
+
+    has_existing = RiderBankAccount.query.filter_by(rider_id=user_id).first() is not None
+    account = RiderBankAccount(
+        id=f"bnk-{uuid.uuid4().hex[:8]}",
+        rider_id=user_id,
+        bank_code=bank_code,
+        bank_name=bank_name,
+        account_number=account_number,
+        account_name=final_name,
+        paystack_recipient_code=recipient_code,
+        is_default=not has_existing,
+    )
+    db.session.add(account)
+    db.session.commit()
+    return jsonify({"bankAccount": account.to_dict()}), 201
+
+
+@rider_bp.post("/withdrawals")
+@limiter.limit("5 per minute")
+@rider_required
+def create_rider_withdrawal():
+    """Initiate an idempotent NGN payout from the rider's wallet balance."""
+    user_id = get_jwt_identity()
+    data = request.get_json(silent=True) or {}
+    idempotency_key = (
+        request.headers.get("Idempotency-Key") or data.get("idempotencyKey") or ""
+    ).strip()
+    if not idempotency_key:
+        return jsonify({"error": "Idempotency-Key header is required."}), 400
+
+    profile = (
+        db.session.query(RiderProfile)
+        .filter_by(user_id=user_id)
+        .with_for_update()
+        .first()
+    )
+    if not profile:
+        return jsonify({"error": "Rider profile not found."}), 404
+
+    existing_payout = RiderPayout.query.filter_by(
+        idempotency_key=idempotency_key,
+        rider_id=user_id,
+    ).first()
+    if existing_payout:
+        return jsonify({
+            "payout": existing_payout.to_dict(),
+            "walletBalance": profile.wallet_balance,
+        }), 200
+
+    try:
+        amount = int(data.get("amount") or 0)
+    except (TypeError, ValueError):
+        return jsonify({"error": "amount must be a valid integer."}), 400
+
+    if amount < 500:
+        return jsonify({"error": "Minimum withdrawal is ₦500."}), 400
+    if amount > profile.wallet_balance:
+        return jsonify({"error": "Insufficient wallet balance."}), 400
+
+    bank_account_id = (data.get("bankAccountId") or "").strip()
+    bank_account = RiderBankAccount.query.filter_by(
+        id=bank_account_id,
+        rider_id=user_id,
+    ).first()
+    if not bank_account:
+        return jsonify({"error": "Selected bank account not found."}), 404
+
+    reference = f"WD-{uuid.uuid4().hex[:10].upper()}"
+    try:
+        transfer_res = initiate_transfer(
+            amount_ngn=amount,
+            recipient_code=bank_account.paystack_recipient_code,
+            reference=reference,
+            reason=f"Shoply Rider Payout ({reference})",
+        )
+    except ValueError as exc:
+        db.session.rollback()
+        return jsonify({"error": str(exc)}), 400
+    except RuntimeError as exc:
+        db.session.rollback()
+        return jsonify({"error": str(exc)}), 502
+
+    profile.wallet_balance -= amount
+    payout = RiderPayout(
+        id=f"pay-{uuid.uuid4().hex[:8]}",
+        rider_id=user_id,
+        bank_account_id=bank_account.id,
+        amount=amount,
+        fee=0,
+        status=transfer_res.get("status", "processing"),
+        idempotency_key=idempotency_key,
+        reference=reference,
+        paystack_transfer_code=transfer_res.get("transferCode"),
+    )
+    tx = RiderTransaction(
+        id=f"rtx-{uuid.uuid4().hex[:10]}",
+        rider_id=user_id,
+        type="withdrawal",
+        amount=amount,
+        balance_after=profile.wallet_balance,
+        title=f"Withdrawal to {bank_account.bank_name}",
+        reference=reference,
+        status="processing",
+    )
+    db.session.add(payout)
+    db.session.add(tx)
+    db.session.commit()
+
+    return jsonify({
+        "payout": payout.to_dict(),
+        "walletBalance": profile.wallet_balance,
+        "transaction": tx.to_dict(),
+    }), 201
+
+
+@rider_bp.patch("/vehicle")
+@rider_required
+def update_rider_vehicle():
+    """Update the authenticated rider's vehicle type and plate number."""
+    user_id = get_jwt_identity()
+    profile = RiderProfile.query.filter_by(user_id=user_id).first()
+    if not profile:
+        return jsonify({"error": "Rider profile not found."}), 404
+
+    data = request.get_json(silent=True) or {}
+    if "vehicleType" in data and data["vehicleType"]:
+        v_type = str(data["vehicleType"]).strip().lower()
+        if v_type not in ALLOWED_VEHICLE_TYPES:
+            return jsonify({
+                "error": "Invalid vehicleType. Choose from: motorcycle, bicycle, car, van."
+            }), 400
+        profile.vehicle_type = v_type
+
+    if "plateNumber" in data:
+        profile.plate_number = str(data["plateNumber"] or "").strip().upper() or None
+
+    db.session.commit()
+    return jsonify({"riderProfile": profile.to_dict()}), 200
+
+
+@rider_bp.get("/support-tickets")
+@rider_required
+def list_rider_tickets():
+    """List support tickets opened by the authenticated rider."""
+    user_id = get_jwt_identity()
+    tickets = (
+        RiderSupportTicket.query.filter_by(rider_id=user_id)
+        .order_by(RiderSupportTicket.created_at.desc())
+        .limit(50)
+        .all()
+    )
+    return jsonify({"tickets": [t.to_dict() for t in tickets]}), 200
+
+
+@rider_bp.post("/support-tickets")
+@rider_required
+def create_rider_ticket():
+    """Create a support ticket for the authenticated rider."""
+    user_id = get_jwt_identity()
+    data = request.get_json(silent=True) or {}
+    subject = (data.get("subject") or "").strip()
+    message = (data.get("message") or "").strip()
+    delivery_id = (data.get("deliveryId") or "").strip() or None
+
+    if not subject or not message:
+        return jsonify({"error": "subject and message are required."}), 400
+
+    ticket = RiderSupportTicket(
+        id=f"tkt-{uuid.uuid4().hex[:8]}",
+        rider_id=user_id,
+        subject=subject[:160],
+        message=message,
+        delivery_id=delivery_id,
+    )
+    db.session.add(ticket)
+    db.session.commit()
+    return jsonify({"ticket": ticket.to_dict()}), 201
 

@@ -7,11 +7,14 @@ from app.extensions import db
 from app.models import (
     CartItemModel,
     DeliveryAddress,
+    DeliveryAssignment,
     Order,
     OrderItem,
     Product,
     ProductVariation,
     PromoCode,
+    RiderProfile,
+    User,
 )
 
 orders_bp = Blueprint("orders", __name__)
@@ -101,6 +104,66 @@ def get_order(order_id: str):
         return jsonify({"error": "Order not found."}), 404
 
     return jsonify({"order": order.to_dict()}), 200
+
+
+@orders_bp.get("/<order_id>/tracking")
+@jwt_required()
+def get_order_tracking(order_id: str):
+    """Return assigned rider live location, vehicle info, and active delivery PIN for the order owner."""
+    user_id = get_jwt_identity()
+    order = Order.query.filter_by(id=order_id, user_id=user_id).first()
+    if not order:
+        return jsonify({"error": "Order not found."}), 404
+
+    assignment = (
+        DeliveryAssignment.query.filter(
+            DeliveryAssignment.order_id == order.id,
+            DeliveryAssignment.status != "rejected",
+        )
+        .order_by(DeliveryAssignment.assigned_at.desc())
+        .first()
+    )
+
+    if not assignment:
+        return jsonify({
+            "orderId": order.id,
+            "orderStatus": order.status,
+            "timelineStep": order.timeline_step,
+            "delivery": None,
+            "rider": None,
+        }), 200
+
+    rider_user = db.session.get(User, assignment.rider_id)
+    rider_profile = RiderProfile.query.filter_by(user_id=assignment.rider_id).first()
+    show_pin = assignment.status in ("assigned", "accepted", "picked_up", "in_transit")
+
+    return jsonify({
+        "orderId": order.id,
+        "orderStatus": order.status,
+        "timelineStep": order.timeline_step,
+        "delivery": {
+            "id": assignment.id,
+            "status": assignment.status,
+            "deliveryPin": assignment.delivery_pin if show_pin else None,
+            "assignedAt": assignment.assigned_at.isoformat(),
+            "deliveredAt": (
+                assignment.delivered_at.isoformat() if assignment.delivered_at else None
+            ),
+        },
+        "rider": {
+            "fullName": rider_user.full_name if rider_user else "Shoply Rider",
+            "phoneNumber": rider_user.phone_number if rider_user else None,
+            "vehicleType": rider_profile.vehicle_type if rider_profile else "motorcycle",
+            "plateNumber": rider_profile.plate_number if rider_profile else None,
+            "currentLat": rider_profile.current_lat if rider_profile else None,
+            "currentLng": rider_profile.current_lng if rider_profile else None,
+            "lastLocationAt": (
+                rider_profile.last_location_at.isoformat()
+                if rider_profile and rider_profile.last_location_at
+                else None
+            ),
+        },
+    }), 200
 
 
 @orders_bp.post("")

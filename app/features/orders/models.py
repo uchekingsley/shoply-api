@@ -58,6 +58,24 @@ class Order(db.Model):
         "OrderItem", back_populates="order", cascade="all, delete-orphan"
     )
 
+    def _active_rider_summary(self) -> str | None:
+        if self.status == "Cancelled":
+            return None
+        from app.features.auth.models import User
+
+        active = next(
+            (d for d in reversed(self.deliveries or []) if d.status != "rejected"),
+            None,
+        )
+        if not active:
+            return None
+        rider_user = db.session.get(User, active.rider_id)
+        if not rider_user:
+            return None
+        if rider_user.phone_number:
+            return f"{rider_user.full_name} ({rider_user.phone_number})"
+        return rider_user.full_name
+
     def to_dict(self) -> dict:
         return {
             "id": self.id,
@@ -72,11 +90,7 @@ class Order(db.Model):
                 else "Arriving Today, 2:00 – 5:00 PM"
             ),
             "courierHub": "Shoply Express • Ikeja Dispatch Hub",
-            "riderInfo": (
-                "Tunde A. (+234 809 555 0199)"
-                if self.timeline_step >= 3 and self.status != "Cancelled"
-                else None
-            ),
+            "riderInfo": self._active_rider_summary(),
             "paymentMethod": self.payment_method,
             "paymentLabel": self.payment_label,
             "paymentStatus": self.payment_status,

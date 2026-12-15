@@ -1,3 +1,4 @@
+from datetime import datetime, timedelta, timezone
 from functools import wraps
 import os
 import random
@@ -15,11 +16,14 @@ from app.models import (
     Product,
     ProductVariation,
     PromoCode,
+    RiderPayout,
     RiderProfile,
     User,
 )
 from app.features.notifications.routes import create_user_notification
 from app.features.orders.routes import expire_stale_pending_orders
+from app.services.notifications_sender import send_expo_push
+from app.services.supabase_storage import create_signed_read_url
 
 admin_bp = Blueprint("admin", __name__)
 
@@ -404,17 +408,69 @@ def admin_verify_rider(user_id: str):
 
     data = request.get_json(silent=True) or {}
     status = (data.get("status") or "").strip().lower()
+    rejection_reason = (data.get("rejectionReason") or "").strip() or None
     if status not in ("approved", "rejected", "suspended", "pending"):
         return jsonify({
             "error": "Invalid status. Choose from: approved, rejected, suspended, pending."
         }), 400
+    if status in ("rejected", "suspended") and not rejection_reason:
+        return jsonify({
+            "error": "rejectionReason is required when rejecting or suspending a rider."
+        }), 400
 
     profile.verification_status = status
+    profile.rejection_reason = None if status == "approved" else rejection_reason
     if status != "approved":
         profile.is_online = False
-    _log_admin_action("rider.verification_updated", "user", user_id, {"status": status})
+    _log_admin_action(
+        "rider.verification_updated",
+        "user",
+        user_id,
+        {"status": status, "rejectionReason": rejection_reason},
+    )
     db.session.commit()
+    push_body = (
+        f"Your rider account status is now {status}: {rejection_reason}"
+        if rejection_reason
+        else f"Your rider account status is now {status}."
+    )
+    send_expo_push(
+        profile.expo_push_token,
+        title="Shoply Rider Verification Update",
+        body=push_body,
+        data={"type": "verification_updated", "status": status},
+    )
     return jsonify({"riderProfile": profile.to_dict()}), 200
+
+
+@admin_bp.get("/riders/<user_id>/documents")
+@admin_required
+def admin_get_rider_documents(user_id: str):
+    """Return short-lived Supabase signed URLs for inspecting a rider's private KYC documents."""
+    profile = RiderProfile.query.filter_by(user_id=user_id).first()
+    if not profile:
+        return jsonify({"error": "Rider profile not found."}), 404
+
+    return jsonify({
+        "documents": {
+            "idDocumentUrl": create_signed_read_url("rider-kyc", profile.id_document_path),
+            "driversLicenseUrl": create_signed_read_url("rider-kyc", profile.drivers_license_path),
+            "vehicleInsuranceUrl": create_signed_read_url("rider-kyc", profile.vehicle_insurance_path),
+            "selfieUrl": create_signed_read_url("rider-kyc", profile.selfie_path),
+        }
+    }), 200
+
+
+@admin_bp.get("/deliveries/<delivery_id>/pod")
+@admin_required
+def admin_get_delivery_pod(delivery_id: str):
+    """Return a short-lived signed URL for viewing a delivery's Proof of Delivery photo."""
+    delivery = db.session.get(DeliveryAssignment, delivery_id)
+    if not delivery:
+        return jsonify({"error": "Delivery assignment not found."}), 404
+    return jsonify({
+        "podPhotoUrl": create_signed_read_url("delivery-pod", delivery.pod_photo_path),
+    }), 200
 
 
 @admin_bp.post("/orders/<order_id>/assign-rider")
@@ -425,11 +481,28 @@ def admin_assign_rider(order_id: str):
     if not order:
         return jsonify({"error": "Order not found."}), 404
 
+    existing_active = DeliveryAssignment.query.filter(
+        DeliveryAssignment.order_id == order.id,
+        DeliveryAssignment.status.in_(["assigned", "accepted", "picked_up", "in_transit"]),
+    ).first()
+    if existing_active:
+        return jsonify({
+            "error": "Order already has an active rider assignment.",
+            "activeDeliveryId": existing_active.id,
+        }), 409
+
     data = request.get_json(silent=True) or {}
     rider_id = (data.get("riderId") or "").strip()
-    rider_fee = int(data.get("riderFee") or 1500)
     if not rider_id:
         return jsonify({"error": "riderId is required."}), 400
+
+    raw_fee = data.get("riderFee")
+    try:
+        rider_fee = int(raw_fee) if raw_fee is not None else 1500
+    except (TypeError, ValueError):
+        return jsonify({"error": "riderFee must be a valid integer."}), 400
+    if rider_fee < 0:
+        return jsonify({"error": "riderFee must be zero or positive."}), 400
 
     profile = RiderProfile.query.filter_by(user_id=rider_id).first()
     if not profile or profile.verification_status != "approved":
@@ -443,6 +516,7 @@ def admin_assign_rider(order_id: str):
         status="assigned",
         delivery_pin=pin,
         rider_fee=rider_fee,
+        expires_at=datetime.now(timezone.utc) + timedelta(minutes=10),
     )
     db.session.add(assignment)
     create_user_notification(
@@ -453,7 +527,120 @@ def admin_assign_rider(order_id: str):
     )
     _log_admin_action("order.rider_assigned", "order", order.id, {"riderId": rider_id})
     db.session.commit()
-    return jsonify({"delivery": assignment.to_dict(include_pin=True)}), 201
+    send_expo_push(
+        profile.expo_push_token,
+        title="New Delivery Assignment",
+        body=f"Order {order.id} assigned to you (Fee: ₦{rider_fee:,}).",
+        data={"type": "delivery_assigned", "deliveryId": assignment.id, "orderId": order.id},
+    )
+    return jsonify({
+        "delivery": assignment.to_dict(include_pin=True),
+        "riderOnline": profile.is_online,
+    }), 201
+
+
+@admin_bp.get("/deliveries")
+@admin_required
+def admin_list_deliveries():
+    """List delivery assignments with optional status filter for dispatch & issue monitoring."""
+    status_filter = (request.args.get("status") or "").strip().lower()
+    query = DeliveryAssignment.query
+    if status_filter:
+        query = query.filter_by(status=status_filter)
+
+    rows = query.order_by(DeliveryAssignment.assigned_at.desc()).limit(100).all()
+    results = []
+    for row in rows:
+        item = row.to_dict(include_pin=True)
+        rider_user = db.session.get(User, row.rider_id)
+        item["riderName"] = rider_user.full_name if rider_user else None
+        item["riderPhone"] = rider_user.phone_number if rider_user else None
+        results.append(item)
+    return jsonify({"deliveries": results}), 200
+
+
+@admin_bp.post("/deliveries/<delivery_id>/reassign")
+@admin_required
+def admin_reassign_delivery(delivery_id: str):
+    """Cancel an issue-reported or stale assignment and dispatch a new approved rider."""
+    current = db.session.get(DeliveryAssignment, delivery_id)
+    if not current:
+        return jsonify({"error": "Delivery assignment not found."}), 404
+    if current.status == "delivered":
+        return jsonify({"error": "Delivered orders cannot be reassigned."}), 400
+
+    data = request.get_json(silent=True) or {}
+    rider_id = (data.get("riderId") or "").strip()
+    if not rider_id:
+        return jsonify({"error": "riderId is required."}), 400
+
+    raw_fee = data.get("riderFee")
+    try:
+        rider_fee = int(raw_fee) if raw_fee is not None else current.rider_fee
+    except (TypeError, ValueError):
+        return jsonify({"error": "riderFee must be a valid integer."}), 400
+    if rider_fee < 0:
+        return jsonify({"error": "riderFee must be zero or positive."}), 400
+
+    profile = RiderProfile.query.filter_by(user_id=rider_id).first()
+    if not profile or profile.verification_status != "approved":
+        return jsonify({"error": "Selected rider is not approved."}), 400
+
+    current.status = "rejected"
+    pin = f"{random.randint(1000, 9999)}"
+    replacement = DeliveryAssignment(
+        id=f"del-{uuid.uuid4().hex[:8]}",
+        order_id=current.order_id,
+        rider_id=rider_id,
+        status="assigned",
+        delivery_pin=pin,
+        rider_fee=rider_fee,
+        expires_at=datetime.now(timezone.utc) + timedelta(minutes=10),
+    )
+    db.session.add(replacement)
+
+    order = db.session.get(Order, current.order_id)
+    if order:
+        create_user_notification(
+            user_id=order.user_id,
+            title=f"New Rider Assigned for {order.id}",
+            message=f"A new rider has been dispatched. Your delivery PIN is {pin}.",
+            category="order",
+        )
+
+    _log_admin_action(
+        "order.rider_reassigned",
+        "order",
+        current.order_id,
+        {"previousDeliveryId": current.id, "newRiderId": rider_id},
+    )
+    db.session.commit()
+    send_expo_push(
+        profile.expo_push_token,
+        title="New Delivery Assignment",
+        body=f"Order {current.order_id} reassigned to you (Fee: ₦{rider_fee:,}).",
+        data={
+            "type": "delivery_assigned",
+            "deliveryId": replacement.id,
+            "orderId": current.order_id,
+        },
+    )
+    return jsonify({"delivery": replacement.to_dict(include_pin=True)}), 201
+
+
+@admin_bp.get("/rider-payouts")
+@admin_required
+def admin_list_rider_payouts():
+    """List rider withdrawal payouts for admin financial auditing."""
+    payouts = RiderPayout.query.order_by(RiderPayout.created_at.desc()).limit(100).all()
+    results = []
+    for p in payouts:
+        item = p.to_dict()
+        rider_user = db.session.get(User, p.rider_id)
+        item["riderName"] = rider_user.full_name if rider_user else None
+        item["riderEmail"] = rider_user.email if rider_user else None
+        results.append(item)
+    return jsonify({"payouts": results}), 200
 
 
 @admin_bp.get("/banners")

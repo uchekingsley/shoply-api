@@ -10,7 +10,14 @@ from app.features.orders.models import (
     PromoCode,
     WishlistItem,
 )
-from app.features.rider.models import DeliveryAssignment, RiderProfile
+from app.features.rider.models import (
+    DeliveryAssignment,
+    RiderBankAccount,
+    RiderPayout,
+    RiderProfile,
+    RiderSupportTicket,
+    RiderTransaction,
+)
 
 __all__ = [
     "User",
@@ -29,4 +36,8 @@ __all__ = [
     "AuditLog",
     "RiderProfile",
     "DeliveryAssignment",
+    "RiderTransaction",
+    "RiderBankAccount",
+    "RiderPayout",
+    "RiderSupportTicket",
 ]
