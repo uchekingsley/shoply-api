@@ -62,6 +62,7 @@ backend/
 | **Auth** | `POST` | `/api/auth/forgot-password` | Public | Generate 6-digit password reset code (rate-limited) |
 | **Auth** | `POST` | `/api/auth/verify-reset-code` | Public | Validate 6-digit reset code |
 | **Auth** | `POST` | `/api/auth/reset-password` | Public | Set new password using verified code |
+| **Auth** | `POST` | `/api/auth/change-password` | JWT | Change authenticated user password |
 | **Catalog** | `GET` | `/api/categories` | Public | List product categories |
 | **Catalog** | `GET` | `/api/banners` | Public | List promotional home banners |
 | **Catalog** | `GET` | `/api/products` | Public | List products with search & category filters |
@@ -76,6 +77,7 @@ backend/
 | **Cart** | `POST` | `/api/cart/validate-promo` | Public | Validate promo codes (`SHOPLY10`, `NAIJA5000`, `FREESHIP`) |
 | **Orders** | `GET` | `/api/orders` | JWT | List user orders (paginated) |
 | **Orders** | `GET` | `/api/orders/<id>` | JWT | Get single order details |
+| **Orders** | `GET` | `/api/orders/<id>/tracking` | JWT | Live rider GPS, delivery PIN & timeline step |
 | **Orders** | `POST` | `/api/orders` | JWT | Create order & compute Naira totals/delivery fee |
 | **Orders** | `PATCH` | `/api/orders/<id>/cancel` | JWT | Cancel a `Processing` order |
 | **Payments** | `POST` | `/api/payments/initialize` | JWT | Initialize Paystack transaction in kobo (`total * 100`) |
@@ -95,6 +97,16 @@ backend/
 | **Admin** | `GET / POST / PATCH / DELETE` | `/api/admin/banners`, `/api/admin/banners/<id>` | Admin | Manage home carousel banners |
 | **Admin** | `GET / POST` | `/api/admin/categories`, `/api/admin/promos`, `/api/admin/staff` | Admin | Manage categories, promos & admin accounts |
 | **Admin** | `POST` | `/api/admin/uploads/presign` | Admin | Generate validated S3 presigned image upload URL |
+| **Admin** | `GET / PATCH` | `/api/admin/riders`, `/api/admin/riders/<id>/status` | Admin | List riders & approve/reject/suspend KYC |
+| **Admin** | `GET` | `/api/admin/riders/<id>/documents`, `/api/admin/deliveries/<id>/pod` | Admin | Signed Supabase URLs for KYC docs & POD photos |
+| **Admin** | `GET / POST` | `/api/admin/deliveries`, `/api/admin/deliveries/<id>/assign`, `/reassign` | Admin | Monitor deliveries & assign/reassign riders |
+| **Admin** | `GET` | `/api/admin/rider-payouts` | Admin | Audit rider withdrawal payouts & Paystack transfers |
+| **Rider** | `POST / GET` | `/api/rider/register`, `/api/rider/me` | Rider | Register rider profile & fetch own profile |
+| **Rider** | `PATCH / POST` | `/api/rider/availability`, `/api/rider/location`, `/api/rider/device-token` | Rider | Go online/offline, stream GPS & register Expo push token |
+| **Rider** | `POST / PATCH` | `/api/rider/uploads/sign`, `/api/rider/kyc`, `/api/rider/vehicle` | Rider | Signed Supabase uploads, KYC submission & vehicle info |
+| **Rider** | `GET / PATCH` | `/api/rider/deliveries`, `/api/rider/deliveries/<id>/respond`, `/status` | Rider | Active deliveries, accept/reject offers & PIN completion |
+| **Rider** | `GET / POST` | `/api/rider/wallet`, `/api/rider/banks/list`, `/banks`, `/withdrawals` | Rider | Wallet ledger, bank accounts & Paystack withdrawals |
+| **Rider** | `GET / POST` | `/api/rider/support-tickets` | Rider | Rider support tickets & issue reporting |
 
 ### Example Response (`GET /api/health`)
 
