@@ -245,6 +245,7 @@ def reset_password():
 
 @auth_bp.post("/change-password")
 @jwt_required()
+@limiter.limit("5 per minute")
 def change_password():
     """Change password for an authenticated user after verifying currentPassword."""
     user_id = get_jwt_identity()
