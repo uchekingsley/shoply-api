@@ -170,6 +170,15 @@ pytest -v
 ```
 
 
+## Documentation
+
+Full ecosystem documentation, architecture diagrams, API reference, and deployment/operations runbook live in [`docs/`](./docs/README.md):
+
+- [Docs Index](./docs/README.md)
+- [Ecosystem Architecture & Diagrams](./docs/ECOSYSTEM.md)
+- [API Reference](./docs/API_REFERENCE.md)
+- [Deployment & Operations Runbook](./docs/DEPLOYMENT_AND_RUNBOOK.md)
+
 ## Shoply Ecosystem
 - **Customer App (React Native / Expo):** [uchekingsley/shoply](https://github.com/uchekingsley/shoply)
 - **Rider App (React Native / Expo, Feature-Based):** [uchekingsley/shoply-rider](https://github.com/uchekingsley/shoply-rider)
