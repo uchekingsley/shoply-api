@@ -3,6 +3,7 @@ from flask import Blueprint, jsonify, request
 from flask_jwt_extended import get_jwt_identity, jwt_required
 
 from app.extensions import db
+from app.features.auth.routes import PHONE_REGEX, normalize_nigeria_phone
 from app.models import DeliveryAddress
 
 addresses_bp = Blueprint("addresses", __name__)
@@ -33,6 +34,10 @@ def create_address():
         if not (data.get(field) or "").strip():
             return jsonify({"error": f"{field} is required."}), 400
 
+    norm_phone = normalize_nigeria_phone(data["phoneNumber"])
+    if not PHONE_REGEX.match(norm_phone):
+        return jsonify({"error": "Please enter a valid Nigerian phone number (e.g. 08031234567)."}), 400
+
     existing_count = DeliveryAddress.query.filter_by(user_id=user_id).count()
     should_be_default = bool(data.get("isDefault")) or existing_count == 0
 
@@ -45,7 +50,7 @@ def create_address():
         id=f"addr-{uuid.uuid4().hex[:8]}",
         user_id=user_id,
         full_name=data["fullName"].strip(),
-        phone_number=data["phoneNumber"].strip(),
+        phone_number=norm_phone,
         state=data["state"].strip(),
         city_or_lga=data["cityOrLGA"].strip(),
         street_address=data["streetAddress"].strip(),

@@ -63,10 +63,12 @@ class Order(db.Model):
             return None
         from app.features.auth.models import User
 
-        active = next(
-            (d for d in reversed(self.deliveries or []) if d.status != "rejected"),
-            None,
+        deliveries = sorted(
+            (d for d in (self.deliveries or []) if d.status != "rejected"),
+            key=lambda d: d.assigned_at,
+            reverse=True,
         )
+        active = deliveries[0] if deliveries else None
         if not active:
             return None
         rider_user = db.session.get(User, active.rider_id)
