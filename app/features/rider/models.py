@@ -233,6 +233,8 @@ class RiderPayout(db.Model):
     idempotency_key = db.Column(db.String(100), unique=True, nullable=False, index=True)
     reference = db.Column(db.String(100), unique=True, nullable=False, index=True)
     paystack_transfer_code = db.Column(db.String(80), nullable=True)
+    failure_reason = db.Column(db.Text, nullable=True)
+    processed_at = db.Column(db.DateTime, nullable=True)
     created_at = db.Column(
         db.DateTime, default=lambda: datetime.now(timezone.utc), nullable=False
     )
@@ -250,6 +252,8 @@ class RiderPayout(db.Model):
             "fee": self.fee,
             "status": self.status,
             "reference": self.reference,
+            "failureReason": self.failure_reason,
+            "processedAt": self.processed_at.isoformat() if self.processed_at else None,
             "createdAt": self.created_at.isoformat(),
         }
 

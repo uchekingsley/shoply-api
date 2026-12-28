@@ -4,6 +4,7 @@ import math
 import uuid
 from flask import Blueprint, jsonify, request
 from flask_jwt_extended import create_access_token, get_jwt_identity, jwt_required
+from sqlalchemy.exc import IntegrityError
 
 from app.extensions import db, limiter
 from app.models import (
@@ -787,7 +788,21 @@ def create_rider_withdrawal():
     )
     db.session.add(payout)
     db.session.add(tx)
-    db.session.commit()
+    try:
+        db.session.commit()
+    except IntegrityError:
+        db.session.rollback()
+        existing = RiderPayout.query.filter_by(
+            idempotency_key=idempotency_key,
+            rider_id=user_id,
+        ).first()
+        fresh_profile = RiderProfile.query.filter_by(user_id=user_id).first()
+        if existing:
+            return jsonify({
+                "payout": existing.to_dict(),
+                "walletBalance": fresh_profile.wallet_balance if fresh_profile else 0,
+            }), 200
+        return jsonify({"error": "Duplicate withdrawal request."}), 409
 
     return jsonify({
         "payout": payout.to_dict(),
