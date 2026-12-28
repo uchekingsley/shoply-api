@@ -359,6 +359,13 @@ def accept_delivery(delivery_id: str):
 
     delivery.status = "accepted"
     delivery.accepted_at = datetime.now(timezone.utc)
+    if delivery.order:
+        create_user_notification(
+            user_id=delivery.order.user_id,
+            title=f"Rider Accepted Order {delivery.order.id}",
+            message=f"A rider has accepted your order {delivery.order.id} and is heading to the hub for pickup.",
+            category="order",
+        )
     db.session.commit()
     return jsonify({"delivery": delivery.to_dict(include_pin=False)}), 200
 

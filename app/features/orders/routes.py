@@ -307,6 +307,15 @@ def cancel_order(order_id: str):
     if order.status != "Processing":
         return jsonify({"error": "Only Processing orders can be cancelled."}), 400
 
+    active_delivery = DeliveryAssignment.query.filter(
+        DeliveryAssignment.order_id == order.id,
+        DeliveryAssignment.status.in_(["assigned", "accepted", "picked_up", "in_transit"]),
+    ).first()
+    if active_delivery:
+        return jsonify({
+            "error": "This order has already been dispatched to a rider and cannot be cancelled. Please contact support."
+        }), 400
+
     for item in order.items:
         if item.variation_name:
             variation = (
