@@ -133,10 +133,18 @@ def update_current_user():
         new_email = data["email"].strip().lower()
         if not EMAIL_REGEX.match(new_email):
             return jsonify({"error": "Please enter a valid email address."}), 400
-        existing = User.query.filter(User.email == new_email, User.id != user_id).first()
-        if existing:
-            return jsonify({"error": "Email is already in use."}), 409
-        user.email = new_email
+        if new_email != (user.email or "").strip().lower():
+            current_password = data.get("currentPassword") or ""
+            if not current_password:
+                return jsonify({
+                    "error": "Current password is required to change your email address."
+                }), 403
+            if not user.check_password(current_password):
+                return jsonify({"error": "Current password is incorrect."}), 403
+            existing = User.query.filter(User.email == new_email, User.id != user_id).first()
+            if existing:
+                return jsonify({"error": "Email is already in use."}), 409
+            user.email = new_email
 
     if "phoneNumber" in data and data["phoneNumber"]:
         norm_phone = normalize_nigeria_phone(data["phoneNumber"])

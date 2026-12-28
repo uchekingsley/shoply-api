@@ -594,3 +594,114 @@ def test_sweep_stamps_verified_at_on_failed_verify(ctx):
         assert r_sw.status_code == 200
         assert r_sw.get_json()["checkedPayouts"] == 1
     assert db.session.get(RiderPayout, pid).verified_at is not None
+
+
+def test_verify_payment_does_not_erase_needs_refund(ctx, monkeypatch):
+    from unittest.mock import MagicMock
+    from app.models import AuditLog
+
+    monkeypatch.setenv("PAYSTACK_SECRET_KEY", "sk_test_vp_secret")
+    o1 = Order(
+        id="SHP-VP-REFUND",
+        user_id=ctx["cust_id"],
+        status="Expired",
+        payment_method="card",
+        payment_label="Paystack Card",
+        payment_status="needs_refund",
+        payment_reference="PAY-VP-1",
+        delivery_address_snapshot={"streetAddress": "10 Test Road"},
+        subtotal=5000,
+        delivery_fee=2500,
+        total=7500,
+    )
+    o2 = Order(
+        id="SHP-VP-CANCEL",
+        user_id=ctx["cust_id"],
+        status="Cancelled",
+        payment_method="card",
+        payment_label="Paystack Card",
+        payment_status="pending",
+        payment_reference="PAY-VP-2",
+        delivery_address_snapshot={"streetAddress": "10 Test Road"},
+        subtotal=5000,
+        delivery_fee=2500,
+        total=7500,
+    )
+    db.session.add_all([o1, o2])
+    db.session.commit()
+
+    # Existing needs_refund MUST NOT be erased
+    r1 = ctx["client"].get("/api/payments/verify/PAY-VP-1", headers=ctx["cust_headers"])
+    assert r1.status_code == 200
+    assert r1.get_json()["verified"] is False
+    assert r1.get_json()["needsRefund"] is True
+    assert db.session.get(Order, "SHP-VP-REFUND").payment_status == "needs_refund"
+
+    # Cancelled order verified as paid on Paystack MUST become needs_refund, never paid
+    ok_resp = MagicMock(ok=True)
+    ok_resp.json.return_value = {
+        "status": True,
+        "data": {"status": "success", "currency": "NGN", "amount": 750000},
+    }
+    with patch("app.features.payments.routes.requests.get", return_value=ok_resp):
+        r2 = ctx["client"].get("/api/payments/verify/PAY-VP-2", headers=ctx["cust_headers"])
+        assert r2.status_code == 200
+        assert r2.get_json()["verified"] is False
+        assert r2.get_json()["needsRefund"] is True
+    assert db.session.get(Order, "SHP-VP-CANCEL").payment_status == "needs_refund"
+    assert AuditLog.query.filter_by(action="order.late_payment_needs_refund", target_id="SHP-VP-CANCEL").count() == 1
+
+
+def test_cancel_paid_order_flags_needs_refund(ctx):
+    from app.models import AuditLog
+
+    o = Order(
+        id="SHP-CANC-PAID",
+        user_id=ctx["cust_id"],
+        status="Processing",
+        payment_method="card",
+        payment_label="Paystack Card",
+        payment_status="paid",
+        payment_reference="PAY-CANC-1",
+        delivery_address_snapshot={"streetAddress": "10 Test Road"},
+        subtotal=5000,
+        delivery_fee=2500,
+        total=7500,
+    )
+    db.session.add(o)
+    db.session.commit()
+
+    r = ctx["client"].patch("/api/orders/SHP-CANC-PAID/cancel", headers=ctx["cust_headers"])
+    assert r.status_code == 200
+    updated = db.session.get(Order, "SHP-CANC-PAID")
+    assert updated.status == "Cancelled"
+    assert updated.payment_status == "needs_refund"
+    assert AuditLog.query.filter_by(action="order.cancelled_paid_needs_refund", target_id="SHP-CANC-PAID").count() == 1
+
+
+def test_email_change_requires_current_password(ctx):
+    c = ctx["client"]
+    rh = ctx["rider_headers"]
+
+    # Missing currentPassword -> 403
+    r_no_pw = c.patch("/api/auth/me", json={"email": "attacker@evil.com"}, headers=rh)
+    assert r_no_pw.status_code == 403
+    assert db.session.get(User, ctx["rider_id"]).email == "rider-fin@shoply.ng"
+
+    # Wrong currentPassword -> 403
+    r_bad_pw = c.patch(
+        "/api/auth/me",
+        json={"email": "attacker@evil.com", "currentPassword": "WrongPassword!"},
+        headers=rh,
+    )
+    assert r_bad_pw.status_code == 403
+    assert db.session.get(User, ctx["rider_id"]).email == "rider-fin@shoply.ng"
+
+    # Valid currentPassword -> 200
+    r_ok = c.patch(
+        "/api/auth/me",
+        json={"email": "new-rider@shoply.ng", "currentPassword": "Password123!"},
+        headers=rh,
+    )
+    assert r_ok.status_code == 200
+    assert db.session.get(User, ctx["rider_id"]).email == "new-rider@shoply.ng"

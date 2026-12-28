@@ -112,6 +112,13 @@ def verify_payment(reference: str):
 
     if order.payment_status == "paid":
         return jsonify({"verified": True, "order": order.to_dict()}), 200
+    if order.payment_status == "needs_refund":
+        return jsonify({"verified": False, "needsRefund": True, "order": order.to_dict()}), 200
+
+    order_id = order.id
+    expected_total = order.total
+    snapshot = order.to_dict()
+    db.session.commit()  # Release read transaction before external HTTP call
 
     secret_key = os.getenv("PAYSTACK_SECRET_KEY", "").strip()
     if not secret_key:
@@ -121,7 +128,7 @@ def verify_payment(reference: str):
     try:
         resp = requests.get(f"{PAYSTACK_VERIFY_URL}/{reference}", headers=headers, timeout=10)
         res_data = resp.json()
-    except requests.RequestException:
+    except (requests.RequestException, ValueError):
         return jsonify({"error": "Unable to verify payment with Paystack."}), 502
 
     tx = res_data.get("data") or {}
@@ -130,19 +137,59 @@ def verify_payment(reference: str):
         and res_data.get("status") is True
         and tx.get("status") == "success"
         and tx.get("currency") == "NGN"
-        and int(tx.get("amount") or 0) == order.total * 100
+        and int(tx.get("amount") or 0) == expected_total * 100
     )
 
     if not is_paid:
         return jsonify({
             "verified": False,
             "error": "Payment was not completed or amount did not match.",
-            "order": order.to_dict(),
+            "order": snapshot,
         }), 402
 
-    order.payment_status = "paid"
+    locked_order = (
+        db.session.query(Order)
+        .filter_by(id=order_id, user_id=user_id)
+        .populate_existing()
+        .with_for_update()
+        .first()
+    )
+    if not locked_order:
+        return jsonify({"error": "Order not found for this payment reference."}), 404
+
+    if locked_order.payment_status == "paid":
+        db.session.commit()
+        return jsonify({"verified": True, "order": locked_order.to_dict()}), 200
+    if locked_order.payment_status == "needs_refund":
+        db.session.commit()
+        return jsonify({"verified": False, "needsRefund": True, "order": locked_order.to_dict()}), 200
+    if locked_order.status in ("Cancelled", "Expired") or locked_order.payment_status == "failed":
+        locked_order.payment_status = "needs_refund"
+        db.session.add(
+            AuditLog(
+                id=f"aud-{uuid.uuid4().hex[:10]}",
+                admin_id="system:paystack_verify",
+                action="order.late_payment_needs_refund",
+                target_type="order",
+                target_id=locked_order.id,
+                details={
+                    "reference": reference,
+                    "orderStatus": locked_order.status,
+                    "amount": locked_order.total,
+                    "source": "verify_payment",
+                },
+            )
+        )
+        db.session.commit()
+        return jsonify({
+            "verified": False,
+            "needsRefund": True,
+            "order": locked_order.to_dict(),
+        }), 200
+
+    locked_order.payment_status = "paid"
     db.session.commit()
-    return jsonify({"verified": True, "order": order.to_dict()}), 200
+    return jsonify({"verified": True, "order": locked_order.to_dict()}), 200
 
 
 @payments_bp.post("/webhook")

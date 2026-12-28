@@ -5,6 +5,7 @@ from flask_jwt_extended import get_jwt_identity, jwt_required
 
 from app.extensions import db
 from app.models import (
+    AuditLog,
     CartItemModel,
     DeliveryAddress,
     DeliveryAssignment,
@@ -303,9 +304,15 @@ def create_order():
 @orders_bp.patch("/<order_id>/cancel")
 @jwt_required()
 def cancel_order(order_id: str):
-    """Cancel a Processing order and restore reserved variation stock."""
+    """Cancel a Processing order, restore reserved variation stock, and flag paid orders for refund."""
     user_id = get_jwt_identity()
-    order = Order.query.filter_by(id=order_id, user_id=user_id).first()
+    order = (
+        db.session.query(Order)
+        .filter_by(id=order_id, user_id=user_id)
+        .populate_existing()
+        .with_for_update()
+        .first()
+    )
     if not order:
         return jsonify({"error": "Order not found."}), 404
 
@@ -326,6 +333,21 @@ def cancel_order(order_id: str):
                 variation.is_available = variation.stock > 0
 
     order.status = "Cancelled"
+    if order.payment_status == "paid":
+        order.payment_status = "needs_refund"
+        db.session.add(
+            AuditLog(
+                id=f"aud-{uuid.uuid4().hex[:10]}",
+                admin_id=f"user:{user_id}",
+                action="order.cancelled_paid_needs_refund",
+                target_type="order",
+                target_id=order.id,
+                details={
+                    "reference": order.payment_reference,
+                    "amount": order.total,
+                },
+            )
+        )
     db.session.commit()
     return jsonify({"order": order.to_dict()}), 200
 
