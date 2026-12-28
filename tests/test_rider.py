@@ -413,16 +413,23 @@ def test_wallet_ledger_banks_idempotent_payout_and_webhook(client, monkeypatch):
     assert client.post("/api/rider/withdrawals", headers=idem_headers, json={"amount": 100, "bankAccountId": bank_id}).status_code == 400
     assert client.post("/api/rider/withdrawals", headers=idem_headers, json={"amount": 9000, "bankAccountId": bank_id}).status_code == 400
 
-    # Valid withdrawal + idempotent replay
+    # Valid withdrawal + idempotent replay (starts as 'requested' until admin approves)
     wd1 = client.post("/api/rider/withdrawals", headers=idem_headers, json={"amount": 2000, "bankAccountId": bank_id})
     assert wd1.status_code == 201
     assert wd1.get_json()["walletBalance"] == 1000
+    payout_id = wd1.get_json()["payout"]["id"]
     ref = wd1.get_json()["payout"]["reference"]
+    assert wd1.get_json()["payout"]["status"] == "requested"
 
     wd_replay = client.post("/api/rider/withdrawals", headers=idem_headers, json={"amount": 2000, "bankAccountId": bank_id})
     assert wd_replay.status_code == 200
     assert wd_replay.get_json()["payout"]["reference"] == ref
     assert wd_replay.get_json()["walletBalance"] == 1000
+
+    # Admin approves payout to move it to 'processing'
+    app_res = client.post(f"/api/admin/rider-payouts/{payout_id}/approve", headers=admin_headers)
+    assert app_res.status_code == 200
+    assert app_res.get_json()["payout"]["status"] == "processing"
 
     # Paystack transfer.failed webhook refunds wallet via immutable refund transaction
     monkeypatch.setenv("PAYSTACK_SECRET_KEY", "sk_test_webhook_secret")
@@ -678,7 +685,7 @@ def test_rider_bank_resolve_default_and_delete(client):
         assert res_ok.get_json() == {
             "accountName": "TUNDE ADE",
             "bankCode": "058",
-            "accountNumber": "0123456789",
+            "accountNumber": "******6789",
         }
 
     # Add two bank accounts for rider 1

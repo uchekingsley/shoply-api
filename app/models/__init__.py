@@ -11,7 +11,9 @@ from app.features.orders.models import (
     WishlistItem,
 )
 from app.features.rider.models import (
+    BankChangeOtp,
     DeliveryAssignment,
+    PaymentWebhookEvent,
     RiderBankAccount,
     RiderPayout,
     RiderProfile,
@@ -39,5 +41,7 @@ __all__ = [
     "RiderTransaction",
     "RiderBankAccount",
     "RiderPayout",
+    "PaymentWebhookEvent",
+    "BankChangeOtp",
     "RiderSupportTicket",
 ]

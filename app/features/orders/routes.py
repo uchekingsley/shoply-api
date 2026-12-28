@@ -187,6 +187,11 @@ def create_order():
     if not isinstance(raw_items, list) or not raw_items:
         return jsonify({"error": "Your cart is empty."}), 400
 
+    if payment_method == "cod":
+        return jsonify({
+            "error": "Pay on Delivery is currently unavailable. Please pay securely with Paystack Card or Bank Transfer."
+        }), 400
+
     if payment_method not in PAYMENT_LABELS:
         return jsonify({"error": "Invalid payment method."}), 400
 

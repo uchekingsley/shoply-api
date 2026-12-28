@@ -17,13 +17,21 @@ from app.models import (
     Product,
     ProductVariation,
     PromoCode,
+    RiderBankAccount,
     RiderPayout,
     RiderProfile,
+    RiderTransaction,
     User,
 )
 from app.features.notifications.routes import create_user_notification
 from app.features.orders.routes import expire_stale_pending_orders
+from app.features.rider.routes import compute_rider_ledger
 from app.services.notifications_sender import send_expo_push
+from app.services.paystack_transfers import (
+    initiate_transfer,
+    verify_transaction,
+    verify_transfer,
+)
 from app.services.supabase_storage import create_signed_read_url
 
 admin_bp = Blueprint("admin", __name__)
@@ -785,6 +793,334 @@ def admin_list_rider_payouts():
         item["riderEmail"] = rider_user.email if rider_user else None
         results.append(item)
     return jsonify({"payouts": results}), 200
+
+
+def _apply_transfer_outcome(payout: RiderPayout, tx_data: dict) -> str:
+    """Apply a verified Paystack transfer outcome idempotently to a locked payout row."""
+    now = datetime.now(timezone.utc)
+    provider_status = str(tx_data.get("status") or "").lower()
+    payout.provider_status = provider_status[:40] if provider_status else None
+    payout.verified_at = now
+
+    if payout.status != "processing":
+        return payout.status
+
+    if provider_status == "success":
+        payout.status = "success"
+        payout.processed_at = now
+        rtx = RiderTransaction.query.filter_by(
+            reference=payout.reference, type="withdrawal"
+        ).first()
+        if rtx:
+            rtx.status = "completed"
+    elif provider_status in ("failed", "reversed"):
+        payout.status = provider_status
+        payout.processed_at = now
+        reason = (
+            tx_data.get("reason")
+            or tx_data.get("gateway_response")
+            or tx_data.get("message")
+            or f"Paystack transfer {provider_status}"
+        )
+        payout.failure_reason = str(reason)[:500]
+        rtx = RiderTransaction.query.filter_by(
+            reference=payout.reference, type="withdrawal"
+        ).first()
+        if rtx:
+            rtx.status = "failed"
+        profile = (
+            db.session.query(RiderProfile)
+            .filter_by(user_id=payout.rider_id)
+            .with_for_update()
+            .first()
+        )
+        if profile:
+            profile.wallet_balance += payout.amount
+            db.session.add(
+                RiderTransaction(
+                    id=f"rtx-{uuid.uuid4().hex[:10]}",
+                    rider_id=payout.rider_id,
+                    type="refund",
+                    amount=payout.amount,
+                    currency="NGN",
+                    balance_after=profile.wallet_balance,
+                    title=f"Refunded {provider_status} withdrawal {payout.reference}",
+                    reference=f"REV-{payout.reference}",
+                    status="completed",
+                )
+            )
+    return payout.status
+
+
+@admin_bp.post("/rider-payouts/<payout_id>/approve")
+@admin_required
+def admin_approve_rider_payout(payout_id: str):
+    """Re-verify rider eligibility, bank ownership, and ledger balance, then initiate Paystack transfer outside the DB lock."""
+    admin_id = get_jwt_identity()
+
+    # Phase 1: atomic lock & re-verification, then release DB lock before external HTTP call
+    payout = (
+        db.session.query(RiderPayout)
+        .filter_by(id=payout_id)
+        .with_for_update()
+        .first()
+    )
+    if not payout:
+        return jsonify({"error": "Payout request not found."}), 404
+    if payout.status != "requested":
+        return jsonify({
+            "error": f"Only 'requested' payouts can be approved (current: '{payout.status}')."
+        }), 400
+
+    profile = (
+        db.session.query(RiderProfile)
+        .filter_by(user_id=payout.rider_id)
+        .with_for_update()
+        .first()
+    )
+    if not profile or profile.verification_status != "approved":
+        return jsonify({"error": "Rider account is not approved for payouts."}), 400
+
+    bank = db.session.get(RiderBankAccount, payout.bank_account_id) if payout.bank_account_id else None
+    if not bank or bank.rider_id != payout.rider_id:
+        return jsonify({"error": "Verified payout bank account not found for this rider."}), 400
+
+    ledger = compute_rider_ledger(payout.rider_id)
+    if ledger["ledgerBalance"] < 0 or profile.wallet_balance < 0:
+        return jsonify({"error": "Ledger integrity check failed. Reconcile rider wallet before approving."}), 409
+
+    net_amount = payout.net_amount if payout.net_amount else payout.amount - payout.fee
+    if net_amount <= 0:
+        return jsonify({"error": "Net payout amount must be greater than zero."}), 400
+
+    now = datetime.now(timezone.utc)
+    payout.status = "processing"
+    payout.approved_by = admin_id
+    payout.approved_at = now
+    _log_admin_action(
+        "rider.payout_approved",
+        "rider_payout",
+        payout.id,
+        {"riderId": payout.rider_id, "amount": payout.amount, "fee": payout.fee, "netAmount": net_amount},
+    )
+    db.session.commit()
+
+    # Phase 2: external Paystack transfer call OUTSIDE any DB lock
+    try:
+        transfer_res = initiate_transfer(
+            amount_ngn=net_amount,
+            recipient_code=bank.paystack_recipient_code,
+            reference=payout.reference,
+            reason=f"Shoply Rider Payout ({payout.reference})",
+        )
+    except ValueError as exc:
+        # Definitive 4xx rejection from Paystack (transfer was never sent) -> refund safely
+        payout = db.session.query(RiderPayout).filter_by(id=payout_id).with_for_update().first()
+        if payout and payout.status == "processing":
+            payout.status = "failed"
+            payout.failure_reason = str(exc)[:500]
+            payout.processed_at = datetime.now(timezone.utc)
+            rtx = RiderTransaction.query.filter_by(reference=payout.reference, type="withdrawal").first()
+            if rtx:
+                rtx.status = "failed"
+            locked_profile = (
+                db.session.query(RiderProfile)
+                .filter_by(user_id=payout.rider_id)
+                .with_for_update()
+                .first()
+            )
+            if locked_profile:
+                locked_profile.wallet_balance += payout.amount
+                db.session.add(
+                    RiderTransaction(
+                        id=f"rtx-{uuid.uuid4().hex[:10]}",
+                        rider_id=payout.rider_id,
+                        type="refund",
+                        amount=payout.amount,
+                        currency="NGN",
+                        balance_after=locked_profile.wallet_balance,
+                        title=f"Failed payout refund {payout.reference}",
+                        reference=f"REV-{payout.reference}",
+                        status="completed",
+                    )
+                )
+            db.session.commit()
+        return jsonify({"error": str(exc), "payout": payout.to_dict() if payout else None}), 400
+    except RuntimeError as exc:
+        # Ambiguous network/timeout response -> DO NOT auto-refund! Keep processing for verification.
+        return jsonify({
+            "error": str(exc),
+            "status": "processing",
+            "message": "Transfer outcome is pending verification. Use Verify with Paystack before refunding.",
+            "payout": payout.to_dict(),
+        }), 202
+
+    payout = db.session.query(RiderPayout).filter_by(id=payout_id).with_for_update().first()
+    if payout:
+        payout.paystack_transfer_code = transfer_res.get("transferCode")
+        payout.provider_status = transfer_res.get("status", "processing")
+        db.session.commit()
+    return jsonify({"payout": payout.to_dict() if payout else None}), 200
+
+
+@admin_bp.post("/rider-payouts/<payout_id>/reject")
+@admin_required
+def admin_reject_rider_payout(payout_id: str):
+    """Reject a requested payout and return reserved funds via a compensating refund transaction."""
+    admin_id = get_jwt_identity()
+    data = request.get_json(silent=True) or {}
+    reason = (data.get("reason") or "").strip()
+    if not reason:
+        return jsonify({"error": "Rejection reason is required."}), 400
+
+    payout = db.session.query(RiderPayout).filter_by(id=payout_id).with_for_update().first()
+    if not payout:
+        return jsonify({"error": "Payout request not found."}), 404
+    if payout.status != "requested":
+        return jsonify({
+            "error": f"Only 'requested' payouts can be rejected (current: '{payout.status}')."
+        }), 400
+
+    now = datetime.now(timezone.utc)
+    payout.status = "rejected"
+    payout.rejection_reason = reason[:500]
+    payout.approved_by = admin_id
+    payout.processed_at = now
+
+    rtx = RiderTransaction.query.filter_by(reference=payout.reference, type="withdrawal").first()
+    if rtx:
+        rtx.status = "failed"
+
+    profile = db.session.query(RiderProfile).filter_by(user_id=payout.rider_id).with_for_update().first()
+    if profile:
+        profile.wallet_balance += payout.amount
+        db.session.add(
+            RiderTransaction(
+                id=f"rtx-{uuid.uuid4().hex[:10]}",
+                rider_id=payout.rider_id,
+                type="refund",
+                amount=payout.amount,
+                currency="NGN",
+                balance_after=profile.wallet_balance,
+                title=f"Rejected withdrawal {payout.reference}",
+                reference=f"REV-{payout.reference}",
+                status="completed",
+            )
+        )
+    _log_admin_action(
+        "rider.payout_rejected",
+        "rider_payout",
+        payout.id,
+        {"riderId": payout.rider_id, "amount": payout.amount, "reason": reason[:200]},
+    )
+    db.session.commit()
+    return jsonify({"payout": payout.to_dict()}), 200
+
+
+@admin_bp.post("/rider-payouts/<payout_id>/verify")
+@admin_required
+def admin_verify_rider_payout(payout_id: str):
+    """Query Paystack transfer verification to resolve a stuck or ambiguous processing payout."""
+    payout = db.session.query(RiderPayout).filter_by(id=payout_id).with_for_update().first()
+    if not payout:
+        return jsonify({"error": "Payout request not found."}), 404
+
+    tx_data = verify_transfer(payout.reference)
+    if not tx_data:
+        return jsonify({
+            "error": "Unable to verify transfer with Paystack right now.",
+            "payout": payout.to_dict(),
+        }), 502
+
+    _apply_transfer_outcome(payout, tx_data)
+    db.session.commit()
+    return jsonify({"payout": payout.to_dict()}), 200
+
+
+@admin_bp.get("/rider-wallet/reconcile")
+@admin_required
+def admin_reconcile_rider_wallets():
+    """Detect any drift between cached wallet_balance and authoritative ledger, plus stuck payouts."""
+    profiles = RiderProfile.query.all()
+    mismatches = []
+    for profile in profiles:
+        ledger = compute_rider_ledger(profile.user_id)
+        if profile.wallet_balance != ledger["ledgerBalance"]:
+            mismatches.append({
+                "riderId": profile.user_id,
+                "cachedWalletBalance": profile.wallet_balance,
+                "ledgerBalance": ledger["ledgerBalance"],
+                "drift": profile.wallet_balance - ledger["ledgerBalance"],
+            })
+
+    cutoff = datetime.now(timezone.utc) - timedelta(minutes=30)
+    stuck_payouts = [
+        p.to_dict()
+        for p in RiderPayout.query.filter_by(status="processing").all()
+        if p.created_at.replace(tzinfo=timezone.utc) <= cutoff
+    ]
+    return jsonify({
+        "healthy": len(mismatches) == 0 and len(stuck_payouts) == 0,
+        "mismatches": mismatches,
+        "stuckPayouts": stuck_payouts,
+    }), 200
+
+
+@admin_bp.post("/payments/reconcile-pending")
+def admin_reconcile_pending_payments():
+    """Option B sweep: verify all processing payouts and pending Paystack order payments."""
+    cron_secret = os.getenv("RECONCILE_CRON_SECRET", "").strip()
+    header_secret = (request.headers.get("X-Cron-Secret") or "").strip()
+    if cron_secret and header_secret and secrets.compare_digest(cron_secret, header_secret):
+        pass
+    else:
+        from flask_jwt_extended import verify_jwt_in_request
+
+        verify_jwt_in_request()
+        user = db.session.get(User, get_jwt_identity())
+        if not user or user.role != "admin":
+            return jsonify({"error": "Admin access required."}), 403
+
+    checked_payouts = 0
+    resolved_payouts = 0
+    for payout in RiderPayout.query.filter_by(status="processing").limit(50).all():
+        checked_payouts += 1
+        tx_data = verify_transfer(payout.reference)
+        if tx_data:
+            locked = db.session.query(RiderPayout).filter_by(id=payout.id).with_for_update().first()
+            if locked:
+                before = locked.status
+                after = _apply_transfer_outcome(locked, tx_data)
+                if before != after:
+                    resolved_payouts += 1
+                db.session.commit()
+
+    checked_orders = 0
+    resolved_orders = 0
+    pending_orders = Order.query.filter(
+        Order.payment_status == "pending",
+        Order.payment_reference.isnot(None),
+    ).limit(50).all()
+    for order in pending_orders:
+        checked_orders += 1
+        tx_data = verify_transaction(order.payment_reference)
+        if tx_data:
+            status = str(tx_data.get("status") or "").lower()
+            if status == "success" and tx_data.get("currency") == "NGN" and int(tx_data.get("amount") or 0) == order.total * 100:
+                order.payment_status = "paid"
+                resolved_orders += 1
+                db.session.commit()
+            elif status == "failed":
+                order.payment_status = "failed"
+                resolved_orders += 1
+                db.session.commit()
+
+    return jsonify({
+        "checkedPayouts": checked_payouts,
+        "resolvedPayouts": resolved_payouts,
+        "checkedOrders": checked_orders,
+        "resolvedOrders": resolved_orders,
+    }), 200
 
 
 @admin_bp.get("/banners")
