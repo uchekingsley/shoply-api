@@ -409,18 +409,26 @@ def update_delivery_status(delivery_id: str):
         delivery.in_transit_at = now
 
     if delivery.order:
+        was_in_transit = delivery.order.status == "In Transit"
         if new_status == "picked_up":
-            delivery.order.status = "Shipped"
-            delivery.order.timeline_step = 2
+            delivery.order.status = "In Transit"
+            delivery.order.timeline_step = 3
+            create_user_notification(
+                user_id=delivery.order.user_id,
+                title=f"Order {delivery.order.id} Out for Delivery",
+                message=f"Your rider has picked up order {delivery.order.id} and is on the way to you.",
+                category="order",
+            )
         elif new_status == "in_transit":
             delivery.order.status = "In Transit"
             delivery.order.timeline_step = 3
-        create_user_notification(
-            user_id=delivery.order.user_id,
-            title=f"Order {delivery.order.id} {delivery.order.status}",
-            message=f"Your rider updated order {delivery.order.id} to {delivery.order.status}.",
-            category="order",
-        )
+            if not was_in_transit:
+                create_user_notification(
+                    user_id=delivery.order.user_id,
+                    title=f"Order {delivery.order.id} Out for Delivery",
+                    message=f"Your rider is on the way with order {delivery.order.id}.",
+                    category="order",
+                )
 
     db.session.commit()
     return jsonify({"delivery": delivery.to_dict(include_pin=False)}), 200
