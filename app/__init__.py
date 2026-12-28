@@ -117,6 +117,22 @@ def create_app(config_name: str | None = None) -> Flask:
         except Exception:
             db.session.rollback()
 
+        try:
+            db.session.execute(
+                text(
+                    "UPDATE orders SET status = 'In Transit', timeline_step = 3 "
+                    "WHERE timeline_step < 3 "
+                    "AND status NOT IN ('Delivered', 'Cancelled', 'Return Requested') "
+                    "AND id IN ("
+                    "  SELECT order_id FROM delivery_assignments "
+                    "  WHERE status IN ('picked_up', 'in_transit')"
+                    ")"
+                )
+            )
+            db.session.commit()
+        except Exception:
+            db.session.rollback()
+
         # Bootstrap initial admin if ADMIN_EMAIL & ADMIN_PASSWORD are configured
         admin_email = (os.getenv("ADMIN_EMAIL") or "").strip().lower()
         admin_password = os.getenv("ADMIN_PASSWORD") or ""
