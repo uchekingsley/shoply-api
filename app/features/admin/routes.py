@@ -1,12 +1,13 @@
 from datetime import datetime, timedelta, timezone
 from functools import wraps
 import os
-import random
+import secrets
 import uuid
 from flask import Blueprint, jsonify, request
 from flask_jwt_extended import get_jwt_identity, jwt_required
 
 from app.extensions import db
+from app.features.auth.routes import EMAIL_REGEX
 from app.models import (
     AuditLog,
     Banner,
@@ -32,6 +33,7 @@ STATUS_TO_STEP = {
     "Shipped": 2,
     "In Transit": 3,
     "Delivered": 4,
+    "Return Requested": 4,
     "Cancelled": 1,
 }
 
@@ -364,6 +366,8 @@ def admin_create_staff():
 
     if not full_name or not email:
         return jsonify({"error": "First name, last name, and email are required."}), 400
+    if not EMAIL_REGEX.match(email):
+        return jsonify({"error": "Please enter a valid email address."}), 400
     if len(password) < 6:
         return jsonify({"error": "Password must be at least 6 characters."}), 400
     if User.query.filter_by(email=email).first():
@@ -508,7 +512,7 @@ def admin_assign_rider(order_id: str):
     if not profile or profile.verification_status != "approved":
         return jsonify({"error": "Selected rider is not approved."}), 400
 
-    pin = f"{random.randint(1000, 9999)}"
+    pin = f"{1000 + secrets.randbelow(9000)}"
     assignment = DeliveryAssignment(
         id=f"del-{uuid.uuid4().hex[:8]}",
         order_id=order.id,
@@ -587,7 +591,7 @@ def admin_reassign_delivery(delivery_id: str):
         return jsonify({"error": "Selected rider is not approved."}), 400
 
     current.status = "rejected"
-    pin = f"{random.randint(1000, 9999)}"
+    pin = f"{1000 + secrets.randbelow(9000)}"
     replacement = DeliveryAssignment(
         id=f"del-{uuid.uuid4().hex[:8]}",
         order_id=current.order_id,

@@ -176,6 +176,14 @@ def create_app(config_name: str | None = None) -> Flask:
     def not_found(_err):
         return jsonify({"error": "Resource not found"}), 404
 
+    @app.errorhandler(405)
+    def method_not_allowed(_err):
+        return jsonify({"error": "Method not allowed"}), 405
+
+    @app.errorhandler(429)
+    def rate_limit_exceeded(_err):
+        return jsonify({"error": "Too many requests. Please try again later."}), 429
+
     @app.errorhandler(500)
     def internal_error(_err):
         return jsonify({"error": "An unexpected server error occurred"}), 500

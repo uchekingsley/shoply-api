@@ -1,4 +1,6 @@
 import re
+import secrets
+import time
 import uuid
 from flask import Blueprint, jsonify, request
 from flask_jwt_extended import create_access_token, get_jwt_identity, jwt_required
@@ -9,11 +11,11 @@ from app.models import User
 auth_bp = Blueprint("auth", __name__)
 
 EMAIL_REGEX = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
-PHONE_REGEX = re.compile(r"^(\+?234|0)[789][01]\d{8}$")
+PHONE_REGEX = re.compile(r"^(\+?234|0)(70|80|81|90|91)\d{8}$")
 
 
 def normalize_nigeria_phone(raw: str) -> str:
-    cleaned = raw.replace(" ", "").replace("-", "").strip()
+    cleaned = re.sub(r"[\s\-()]", "", raw).strip()
     if cleaned.startswith("0") and len(cleaned) == 11:
         return "+234" + cleaned[1:]
     if cleaned.startswith("234") and len(cleaned) == 13:
@@ -101,7 +103,7 @@ def login():
 def get_current_user():
     """Return the authenticated customer's profile and saved addresses."""
     user_id = get_jwt_identity()
-    user = User.query.get(user_id)
+    user = db.session.get(User, user_id)
     if not user:
         return jsonify({"error": "User account not found."}), 404
 
@@ -151,6 +153,8 @@ def update_current_user():
 
 # In-memory OTP store: { user_id: (code, expires_at_epoch) }
 _RESET_CODES: dict[str, tuple[str, float]] = {}
+_RESET_ATTEMPTS: dict[str, int] = {}
+_MAX_RESET_ATTEMPTS = 5
 
 
 def _find_user_by_identifier(identifier: str) -> User | None:
@@ -163,13 +167,33 @@ def _find_user_by_identifier(identifier: str) -> User | None:
     return User.query.filter_by(phone_number=normalized).first()
 
 
+def _verify_and_track_reset_code(user: User | None, code: str) -> bool:
+    """Return True if the reset code is valid; otherwise track and cap failed attempts."""
+    if not user:
+        return False
+    entry = _RESET_CODES.get(user.id)
+    if not entry:
+        return False
+    expected_code, expires_at = entry
+    if time.time() > expires_at:
+        _RESET_CODES.pop(user.id, None)
+        _RESET_ATTEMPTS.pop(user.id, None)
+        return False
+    if not secrets.compare_digest(expected_code, code):
+        attempts = _RESET_ATTEMPTS.get(user.id, 0) + 1
+        if attempts >= _MAX_RESET_ATTEMPTS:
+            _RESET_CODES.pop(user.id, None)
+            _RESET_ATTEMPTS.pop(user.id, None)
+        else:
+            _RESET_ATTEMPTS[user.id] = attempts
+        return False
+    return True
+
+
 @auth_bp.post("/forgot-password")
 @limiter.limit("5 per minute")
 def forgot_password():
     """Generate a 6-digit password reset code for an email or Nigerian phone."""
-    import random
-    import time
-
     data = request.get_json(silent=True) or {}
     identifier = (data.get("identifier") or "").strip()
     if not identifier:
@@ -181,8 +205,9 @@ def forgot_password():
             "message": "If an account matches that email or phone, a 6-digit reset code has been sent.",
         }), 200
 
-    code = f"{random.randint(100000, 999999)}"
+    code = f"{100000 + secrets.randbelow(900000)}"
     _RESET_CODES[user.id] = (code, time.time() + 15 * 60)
+    _RESET_ATTEMPTS.pop(user.id, None)
 
     from app.services.notifications_sender import send_otp_email, send_otp_sms
 
@@ -200,8 +225,6 @@ def forgot_password():
 @limiter.limit("10 per minute")
 def verify_reset_code():
     """Verify a 6-digit password reset code."""
-    import time
-
     data = request.get_json(silent=True) or {}
     identifier = (data.get("identifier") or "").strip()
     code = (data.get("code") or "").strip()
@@ -210,8 +233,7 @@ def verify_reset_code():
         return jsonify({"error": "Identifier and 6-digit code are required."}), 400
 
     user = _find_user_by_identifier(identifier)
-    entry = _RESET_CODES.get(user.id) if user else None
-    if not entry or entry[0] != code or time.time() > entry[1]:
+    if not _verify_and_track_reset_code(user, code):
         return jsonify({"error": "Invalid or expired reset code."}), 400
 
     return jsonify({"valid": True}), 200
@@ -221,8 +243,6 @@ def verify_reset_code():
 @limiter.limit("5 per minute")
 def reset_password():
     """Reset password using a valid 6-digit code."""
-    import time
-
     data = request.get_json(silent=True) or {}
     identifier = (data.get("identifier") or "").strip()
     code = (data.get("code") or "").strip()
@@ -232,13 +252,13 @@ def reset_password():
         return jsonify({"error": "Valid identifier, code, and password (min 6 chars) are required."}), 400
 
     user = _find_user_by_identifier(identifier)
-    entry = _RESET_CODES.get(user.id) if user else None
-    if not entry or entry[0] != code or time.time() > entry[1]:
+    if not _verify_and_track_reset_code(user, code):
         return jsonify({"error": "Invalid or expired reset code."}), 400
 
-    user.password_hash = generate_password_hash(new_password)
+    user.set_password(new_password)
     db.session.commit()
     _RESET_CODES.pop(user.id, None)
+    _RESET_ATTEMPTS.pop(user.id, None)
 
     return jsonify({"message": "Password reset successful. You can now sign in."}), 200
 
