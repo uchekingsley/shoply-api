@@ -107,6 +107,10 @@ def create_app(config_name: str | None = None) -> Flask:
                 "ALTER TABLE rider_profiles ADD COLUMN IF NOT EXISTS kyc_submitted_at TIMESTAMP",
                 "ALTER TABLE delivery_assignments ADD COLUMN IF NOT EXISTS pod_photo_path VARCHAR(255)",
                 "ALTER TABLE rider_profiles ADD COLUMN IF NOT EXISTS wallet_balance INTEGER NOT NULL DEFAULT 0",
+                "ALTER TABLE rider_profiles ADD COLUMN IF NOT EXISTS city VARCHAR(80)",
+                "ALTER TABLE rider_profiles ADD COLUMN IF NOT EXISTS emergency_contact VARCHAR(40)",
+                "ALTER TABLE rider_profiles ADD COLUMN IF NOT EXISTS vehicle_model VARCHAR(100)",
+                "ALTER TABLE rider_bank_accounts ADD COLUMN IF NOT EXISTS is_default BOOLEAN NOT NULL DEFAULT FALSE",
             ):
                 db.session.execute(text(stmt))
             db.session.commit()

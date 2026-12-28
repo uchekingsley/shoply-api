@@ -426,6 +426,17 @@ def admin_verify_rider(user_id: str):
     profile.rejection_reason = None if status == "approved" else rejection_reason
     if status != "approved":
         profile.is_online = False
+    push_body = (
+        f"Your rider account status is now {status}: {rejection_reason}"
+        if rejection_reason
+        else f"Your rider account status is now {status}."
+    )
+    create_user_notification(
+        user_id=user_id,
+        title="Shoply Rider Verification Update",
+        message=push_body,
+        category="system",
+    )
     _log_admin_action(
         "rider.verification_updated",
         "user",
@@ -433,11 +444,6 @@ def admin_verify_rider(user_id: str):
         {"status": status, "rejectionReason": rejection_reason},
     )
     db.session.commit()
-    push_body = (
-        f"Your rider account status is now {status}: {rejection_reason}"
-        if rejection_reason
-        else f"Your rider account status is now {status}."
-    )
     send_expo_push(
         profile.expo_push_token,
         title="Shoply Rider Verification Update",
@@ -529,6 +535,12 @@ def admin_assign_rider(order_id: str):
         message=f"Your delivery PIN is {pin}. Share it with your rider upon arrival.",
         category="order",
     )
+    create_user_notification(
+        user_id=rider_id,
+        title="New Delivery Assignment",
+        message=f"Order {order.id} assigned to you (Fee: ₦{rider_fee:,}).",
+        category="order",
+    )
     _log_admin_action("order.rider_assigned", "order", order.id, {"riderId": rider_id})
     db.session.commit()
     send_expo_push(
@@ -611,6 +623,12 @@ def admin_reassign_delivery(delivery_id: str):
             message=f"A new rider has been dispatched. Your delivery PIN is {pin}.",
             category="order",
         )
+    create_user_notification(
+        user_id=rider_id,
+        title="New Delivery Assignment",
+        message=f"Order {current.order_id} reassigned to you (Fee: ₦{rider_fee:,}).",
+        category="order",
+    )
 
     _log_admin_action(
         "order.rider_reassigned",

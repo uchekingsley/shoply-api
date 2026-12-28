@@ -14,7 +14,10 @@ class RiderProfile(db.Model):
         index=True,
     )
     vehicle_type = db.Column(db.String(32), default="motorcycle", nullable=False)
+    vehicle_model = db.Column(db.String(100), nullable=True)
     plate_number = db.Column(db.String(32), nullable=True)
+    city = db.Column(db.String(80), nullable=True)
+    emergency_contact = db.Column(db.String(40), nullable=True)
     verification_status = db.Column(
         db.String(24), default="pending", nullable=False
     )  # pending | approved | rejected | suspended
@@ -45,7 +48,10 @@ class RiderProfile(db.Model):
             "email": self.user.email if self.user else None,
             "phoneNumber": self.user.phone_number if self.user else None,
             "vehicleType": self.vehicle_type,
+            "vehicleModel": self.vehicle_model,
             "plateNumber": self.plate_number,
+            "city": self.city,
+            "emergencyContact": self.emergency_contact,
             "verificationStatus": self.verification_status,
             "rejectionReason": self.rejection_reason,
             "idDocumentPath": self.id_document_path,
@@ -118,6 +124,8 @@ class DeliveryAssignment(db.Model):
             "pickedUpAt": self.picked_up_at.isoformat() if self.picked_up_at else None,
             "inTransitAt": self.in_transit_at.isoformat() if self.in_transit_at else None,
             "deliveredAt": self.delivered_at.isoformat() if self.delivered_at else None,
+            "pickupName": "Shoply Express • Ikeja Dispatch Hub",
+            "pickupAddress": "Ikeja Dispatch Hub, Lagos",
             "order": self.order.to_dict() if self.order else None,
         }
         if include_pin:

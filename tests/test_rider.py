@@ -609,3 +609,186 @@ def test_customer_order_tracking_pin_and_rider_coords(client):
     )
     t2 = client.get(f"/api/orders/{order['id']}/tracking", headers=cust_headers)
     assert t2.get_json()["delivery"]["deliveryPin"] is None
+
+
+def test_rider_profile_extended_fields_and_update(client):
+    res = client.post(
+        "/api/rider/register",
+        json={
+            "firstName": "Chidi",
+            "lastName": "Okonkwo",
+            "email": "chidi@shoply.ng",
+            "password": "password123",
+            "vehicleType": "motorcycle",
+            "vehicleModel": "Bajaj Boxer 150",
+            "plateNumber": "lag-456xy",
+            "city": "Lagos",
+            "emergencyContact": "08091112222",
+        },
+    )
+    assert res.status_code == 201
+    body = res.get_json()
+    profile = body["riderProfile"]
+    assert profile["vehicleModel"] == "Bajaj Boxer 150"
+    assert profile["city"] == "Lagos"
+    assert profile["emergencyContact"] == "08091112222"
+    assert profile["plateNumber"] == "LAG-456XY"
+
+    headers = {"Authorization": f"Bearer {body['accessToken']}"}
+    upd = client.patch(
+        "/api/rider/vehicle",
+        headers=headers,
+        json={
+            "vehicleModel": "TVS HLX 125",
+            "city": "Abuja",
+            "emergencyContact": "08093334444",
+        },
+    )
+    assert upd.status_code == 200
+    updated_profile = upd.get_json()["riderProfile"]
+    assert updated_profile["vehicleModel"] == "TVS HLX 125"
+    assert updated_profile["city"] == "Abuja"
+    assert updated_profile["emergencyContact"] == "08093334444"
+
+    me = client.get("/api/rider/me", headers=headers).get_json()["riderProfile"]
+    assert me["vehicleModel"] == "TVS HLX 125"
+    assert me["city"] == "Abuja"
+    assert me["emergencyContact"] == "08093334444"
+
+
+def test_rider_bank_resolve_default_and_delete(client):
+    r1_token, _ = _register_rider(client, email="bankr1@shoply.ng")
+    r2_token, _ = _register_rider(client, email="bankr2@shoply.ng")
+    r1_headers = {"Authorization": f"Bearer {r1_token}"}
+    r2_headers = {"Authorization": f"Bearer {r2_token}"}
+
+    # Resolve validation errors
+    assert client.get("/api/rider/banks/resolve", headers=r1_headers).status_code == 400
+    assert (
+        client.get("/api/rider/banks/resolve?bankCode=058&accountNumber=123", headers=r1_headers).status_code
+        == 400
+    )
+
+    with patch("app.features.rider.routes.resolve_bank_account", return_value="TUNDE ADE"):
+        res_ok = client.get(
+            "/api/rider/banks/resolve?bankCode=058&accountNumber=0123456789",
+            headers=r1_headers,
+        )
+        assert res_ok.status_code == 200
+        assert res_ok.get_json() == {
+            "accountName": "TUNDE ADE",
+            "bankCode": "058",
+            "accountNumber": "0123456789",
+        }
+
+    # Add two bank accounts for rider 1
+    b1 = client.post(
+        "/api/rider/banks",
+        headers=r1_headers,
+        json={"bankCode": "058", "bankName": "GTBank", "accountNumber": "0123456789", "accountName": "Tunde Ade"},
+    )
+    assert b1.status_code == 201
+    b1_data = b1.get_json()["bankAccount"]
+    assert b1_data["isDefault"] is True
+
+    b2 = client.post(
+        "/api/rider/banks",
+        headers=r1_headers,
+        json={"bankCode": "044", "bankName": "Access Bank", "accountNumber": "0987654321", "accountName": "Tunde Ade"},
+    )
+    assert b2.status_code == 201
+    b2_data = b2.get_json()["bankAccount"]
+    assert b2_data["isDefault"] is False
+
+    # Cross-rider isolation
+    assert client.patch(f"/api/rider/banks/{b2_data['id']}/default", headers=r2_headers).status_code == 404
+    assert client.delete(f"/api/rider/banks/{b2_data['id']}", headers=r2_headers).status_code == 404
+
+    # Set b2 as default
+    set_def = client.patch(f"/api/rider/banks/{b2_data['id']}/default", headers=r1_headers)
+    assert set_def.status_code == 200
+    assert set_def.get_json()["bankAccount"]["isDefault"] is True
+
+    banks_list = client.get("/api/rider/banks", headers=r1_headers).get_json()["bankAccounts"]
+    by_id = {b["id"]: b for b in banks_list}
+    assert by_id[b2_data["id"]]["isDefault"] is True
+    assert by_id[b1_data["id"]]["isDefault"] is False
+
+    # Delete default bank (b2) -> b1 promoted back to default
+    del_res = client.delete(f"/api/rider/banks/{b2_data['id']}", headers=r1_headers)
+    assert del_res.status_code == 200
+    assert del_res.get_json()["deleted"] is True
+
+    remaining = client.get("/api/rider/banks", headers=r1_headers).get_json()["bankAccounts"]
+    assert len(remaining) == 1
+    assert remaining[0]["id"] == b1_data["id"]
+    assert remaining[0]["isDefault"] is True
+
+
+def test_rider_stats_pickup_hub_and_db_notifications(client):
+    r1_token, r1_id = _register_rider(client, email="statsr1@shoply.ng")
+    r2_token, r2_id = _register_rider(client, email="statsr2@shoply.ng")
+    r1_headers = {"Authorization": f"Bearer {r1_token}"}
+    r2_headers = {"Authorization": f"Bearer {r2_token}"}
+
+    admin_token, _ = _register_user(client, email="adminstats@shoply.ng", role="admin")
+    admin_headers = {"Authorization": f"Bearer {admin_token}"}
+
+    # Verify riders -> creates DB notifications
+    client.patch(f"/api/admin/riders/{r1_id}/verification", headers=admin_headers, json={"status": "approved"})
+    client.patch(f"/api/admin/riders/{r2_id}/verification", headers=admin_headers, json={"status": "approved"})
+
+    r1_notifs_after_verify = client.get("/api/notifications", headers=r1_headers).get_json()["notifications"]
+    assert any(n["title"] == "Shoply Rider Verification Update" for n in r1_notifs_after_verify)
+
+    # Initial stats
+    s0 = client.get("/api/rider/stats", headers=r1_headers)
+    assert s0.status_code == 200
+    assert s0.get_json() == {
+        "completedDeliveries": 0,
+        "activeDeliveries": 0,
+        "totalEarnings": 0,
+        "walletBalance": 0,
+    }
+
+    # Assign delivery 1 -> verify pickupName/pickupAddress and DB notification
+    _, assign1 = _create_order_and_assign(client, admin_headers, r1_id, fee=2000, tag="st1")
+    d1 = assign1.get_json()["delivery"]
+    assert d1["pickupName"] == "Shoply Express • Ikeja Dispatch Hub"
+    assert d1["pickupAddress"] == "Ikeja Dispatch Hub, Lagos"
+
+    r1_notifs_after_assign = client.get("/api/notifications", headers=r1_headers).get_json()["notifications"]
+    assert any(n["title"] == "New Delivery Assignment" for n in r1_notifs_after_assign)
+
+    # Assign delivery 2 and reassign to rider 2 -> rider 2 gets DB notification
+    _, assign2 = _create_order_and_assign(client, admin_headers, r1_id, fee=1500, tag="st2")
+    d2 = assign2.get_json()["delivery"]
+    client.post(
+        f"/api/admin/deliveries/{d2['id']}/reassign",
+        headers=admin_headers,
+        json={"riderId": r2_id, "riderFee": 1800},
+    )
+    r2_notifs = client.get("/api/notifications", headers=r2_headers).get_json()["notifications"]
+    assert any("reassigned to you" in n["message"] for n in r2_notifs)
+
+    # Assign delivery 3 (stays active for rider 1)
+    _create_order_and_assign(client, admin_headers, r1_id, fee=1000, tag="st3")
+
+    # Complete delivery 1
+    client.post(f"/api/rider/deliveries/{d1['id']}/accept", headers=r1_headers)
+    client.patch(f"/api/rider/deliveries/{d1['id']}/status", headers=r1_headers, json={"status": "in_transit"})
+    assert client.post(
+        f"/api/rider/deliveries/{d1['id']}/complete",
+        headers=r1_headers,
+        json={"pin": d1["deliveryPin"]},
+    ).status_code == 200
+
+    # Check aggregated stats for rider 1
+    s1 = client.get("/api/rider/stats", headers=r1_headers)
+    assert s1.status_code == 200
+    assert s1.get_json() == {
+        "completedDeliveries": 1,
+        "activeDeliveries": 1,
+        "totalEarnings": 2000,
+        "walletBalance": 2000,
+    }

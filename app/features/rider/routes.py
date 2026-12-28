@@ -77,7 +77,10 @@ def register_rider():
     phone = normalize_nigeria_phone(raw_phone) if raw_phone else None
     password = data.get("password") or ""
     vehicle_type = (data.get("vehicleType") or "motorcycle").strip().lower()
+    vehicle_model = (data.get("vehicleModel") or "").strip()[:100] or None
     plate_number = (data.get("plateNumber") or "").strip().upper() or None
+    city = (data.get("city") or "").strip()[:80] or None
+    emergency_contact = (data.get("emergencyContact") or "").strip()[:40] or None
 
     if not full_name:
         return jsonify({"error": "First name and last name are required."}), 400
@@ -113,7 +116,10 @@ def register_rider():
         id=f"rid-{uuid.uuid4().hex[:8]}",
         user_id=user.id,
         vehicle_type=vehicle_type,
+        vehicle_model=vehicle_model,
         plate_number=plate_number,
+        city=city,
+        emergency_contact=emergency_contact,
         verification_status="pending",
     )
     db.session.add(profile)
@@ -137,6 +143,38 @@ def get_rider_me():
     return jsonify({
         "user": user.to_dict() if user else None,
         "riderProfile": profile.to_dict() if profile else None,
+    }), 200
+
+
+@rider_bp.get("/stats")
+@rider_required
+def get_rider_stats():
+    """Return DB-aggregated delivery counts and earnings summary for the rider."""
+    user_id = get_jwt_identity()
+    profile = RiderProfile.query.filter_by(user_id=user_id).first()
+    if not profile:
+        return jsonify({"error": "Rider profile not found."}), 404
+
+    completed_count = (
+        db.session.query(db.func.count(DeliveryAssignment.id))
+        .filter_by(rider_id=user_id, status="delivered")
+        .scalar()
+        or 0
+    )
+    active_count = (
+        db.session.query(db.func.count(DeliveryAssignment.id))
+        .filter(
+            DeliveryAssignment.rider_id == user_id,
+            DeliveryAssignment.status.in_(["assigned", "accepted", "picked_up", "in_transit"]),
+        )
+        .scalar()
+        or 0
+    )
+    return jsonify({
+        "completedDeliveries": completed_count,
+        "activeDeliveries": active_count,
+        "totalEarnings": profile.total_earnings,
+        "walletBalance": profile.wallet_balance,
     }), 200
 
 
@@ -588,6 +626,70 @@ def add_rider_bank():
     return jsonify({"bankAccount": account.to_dict()}), 201
 
 
+@rider_bp.get("/banks/resolve")
+@rider_required
+def resolve_rider_bank():
+    """Resolve a Nigerian bank account holder name via Paystack."""
+    bank_code = (request.args.get("bankCode") or "").strip()
+    account_number = (request.args.get("accountNumber") or "").strip()
+    if not bank_code:
+        return jsonify({"error": "bankCode is required."}), 400
+    if len(account_number) != 10 or not account_number.isdigit():
+        return jsonify({"error": "Account number must be 10 digits."}), 400
+
+    try:
+        account_name = resolve_bank_account(account_number, bank_code)
+    except ValueError as exc:
+        return jsonify({"error": str(exc)}), 400
+    except RuntimeError as exc:
+        return jsonify({"error": str(exc)}), 502
+
+    return jsonify({
+        "accountName": account_name,
+        "bankCode": bank_code,
+        "accountNumber": account_number,
+    }), 200
+
+
+@rider_bp.delete("/banks/<bank_id>")
+@rider_required
+def delete_rider_bank(bank_id: str):
+    """Delete a payout bank account owned by the authenticated rider."""
+    user_id = get_jwt_identity()
+    account = RiderBankAccount.query.filter_by(id=bank_id, rider_id=user_id).first()
+    if not account:
+        return jsonify({"error": "Bank account not found."}), 404
+
+    was_default = account.is_default
+    db.session.delete(account)
+    db.session.flush()
+    if was_default:
+        next_account = (
+            RiderBankAccount.query.filter_by(rider_id=user_id)
+            .order_by(RiderBankAccount.created_at.desc())
+            .first()
+        )
+        if next_account:
+            next_account.is_default = True
+    db.session.commit()
+    return jsonify({"deleted": True, "id": bank_id}), 200
+
+
+@rider_bp.patch("/banks/<bank_id>/default")
+@rider_required
+def set_default_rider_bank(bank_id: str):
+    """Mark one of the rider's saved bank accounts as default."""
+    user_id = get_jwt_identity()
+    account = RiderBankAccount.query.filter_by(id=bank_id, rider_id=user_id).first()
+    if not account:
+        return jsonify({"error": "Bank account not found."}), 404
+
+    RiderBankAccount.query.filter_by(rider_id=user_id).update({"is_default": False})
+    account.is_default = True
+    db.session.commit()
+    return jsonify({"bankAccount": account.to_dict()}), 200
+
+
 @rider_bp.post("/withdrawals")
 @limiter.limit("5 per minute")
 @rider_required
@@ -689,7 +791,7 @@ def create_rider_withdrawal():
 @rider_bp.patch("/vehicle")
 @rider_required
 def update_rider_vehicle():
-    """Update the authenticated rider's vehicle type and plate number."""
+    """Update the authenticated rider's vehicle details, city, and emergency contact."""
     user_id = get_jwt_identity()
     profile = RiderProfile.query.filter_by(user_id=user_id).first()
     if not profile:
@@ -704,8 +806,17 @@ def update_rider_vehicle():
             }), 400
         profile.vehicle_type = v_type
 
+    if "vehicleModel" in data:
+        profile.vehicle_model = str(data["vehicleModel"] or "").strip()[:100] or None
+
     if "plateNumber" in data:
         profile.plate_number = str(data["plateNumber"] or "").strip().upper() or None
+
+    if "city" in data:
+        profile.city = str(data["city"] or "").strip()[:80] or None
+
+    if "emergencyContact" in data:
+        profile.emergency_contact = str(data["emergencyContact"] or "").strip()[:40] or None
 
     db.session.commit()
     return jsonify({"riderProfile": profile.to_dict()}), 200
