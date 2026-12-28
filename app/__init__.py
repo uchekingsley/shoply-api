@@ -27,6 +27,24 @@ def create_app(config_name: str | None = None) -> Flask:
     load_dotenv()
 
     env = config_name or os.getenv("FLASK_ENV", "development")
+
+    sentry_dsn = os.getenv("SENTRY_DSN", "").strip()
+    if sentry_dsn and env != "testing":
+        try:
+            import sentry_sdk
+            from sentry_sdk.integrations.flask import FlaskIntegration
+
+            sentry_sdk.init(
+                dsn=sentry_dsn,
+                integrations=[FlaskIntegration()],
+                environment=env,
+                traces_sample_rate=float(os.getenv("SENTRY_TRACES_SAMPLE_RATE", "0.1")),
+                send_default_pii=False,
+            )
+        except Exception:
+            # Never prevent the API from booting if Sentry is unavailable
+            pass
+
     app = Flask(__name__)
     app.wsgi_app = ProxyFix(app.wsgi_app, x_for=1, x_proto=1, x_host=1)
     app.config.from_object(config_by_name.get(env, config_by_name["development"]))
