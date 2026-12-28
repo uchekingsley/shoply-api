@@ -112,6 +112,13 @@ class DeliveryAssignment(db.Model):
     order = db.relationship("Order", backref=db.backref("deliveries", lazy=True))
 
     def to_dict(self, include_pin: bool = False) -> dict:
+        def _iso_utc(dt: datetime | None) -> str | None:
+            if dt is None:
+                return None
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=timezone.utc)
+            return dt.isoformat()
+
         data = {
             "id": self.id,
             "orderId": self.order_id,
@@ -121,18 +128,14 @@ class DeliveryAssignment(db.Model):
             "pinAttempts": self.pin_attempts,
             "issueNote": self.issue_note,
             "podPhotoPath": self.pod_photo_path,
-            "assignedAt": self.assigned_at.isoformat(),
-            "expiresAt": self.expires_at.isoformat() if self.expires_at else None,
-            "acceptedAt": self.accepted_at.isoformat() if self.accepted_at else None,
-            "pickedUpAt": self.picked_up_at.isoformat() if self.picked_up_at else None,
-            "inTransitAt": self.in_transit_at.isoformat() if self.in_transit_at else None,
-            "deliveredAt": self.delivered_at.isoformat() if self.delivered_at else None,
-            "returnRequestedAt": (
-                self.return_requested_at.isoformat() if self.return_requested_at else None
-            ),
-            "returnedToHubAt": (
-                self.returned_to_hub_at.isoformat() if self.returned_to_hub_at else None
-            ),
+            "assignedAt": _iso_utc(self.assigned_at),
+            "expiresAt": _iso_utc(self.expires_at),
+            "acceptedAt": _iso_utc(self.accepted_at),
+            "pickedUpAt": _iso_utc(self.picked_up_at),
+            "inTransitAt": _iso_utc(self.in_transit_at),
+            "deliveredAt": _iso_utc(self.delivered_at),
+            "returnRequestedAt": _iso_utc(self.return_requested_at),
+            "returnedToHubAt": _iso_utc(self.returned_to_hub_at),
             "pickupName": "Shoply Express • Ikeja Dispatch Hub",
             "pickupAddress": "Ikeja Dispatch Hub, Lagos",
             "order": self.order.to_dict() if self.order else None,
