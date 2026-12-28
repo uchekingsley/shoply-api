@@ -463,3 +463,134 @@ def test_ignored_webhook_not_saved_as_seen(ctx, monkeypatch):
     assert r.status_code == 200
     assert r.get_json()["ignored"] is True
     assert PaymentWebhookEvent.query.filter_by(reference="WD-MISSING-REF").count() == 0
+
+
+def test_late_payment_on_expired_order_flags_needs_refund(ctx, monkeypatch):
+    from app.models import AuditLog
+
+    monkeypatch.setenv("PAYSTACK_SECRET_KEY", "sk_test_late_secret")
+    order = Order(
+        id="SHP-LATE-1",
+        user_id=ctx["cust_id"],
+        status="Expired",
+        payment_method="card",
+        payment_label="Paystack Card",
+        payment_status="pending",
+        payment_reference="PAY-LATE-1",
+        delivery_address_snapshot={"streetAddress": "10 Test Road"},
+        subtotal=5000,
+        delivery_fee=2500,
+        total=7500,
+    )
+    db.session.add(order)
+    db.session.commit()
+
+    body = json.dumps({
+        "event": "charge.success",
+        "data": {"id": 888, "reference": "PAY-LATE-1", "currency": "NGN", "amount": 750000},
+    }).encode("utf-8")
+    sig = hmac.new(b"sk_test_late_secret", body, hashlib.sha512).hexdigest()
+    r = ctx["client"].post(
+        "/api/payments/webhook",
+        data=body,
+        headers={"Content-Type": "application/json", "x-paystack-signature": sig},
+    )
+    assert r.status_code == 200
+    assert r.get_json()["needsRefund"] is True
+    assert db.session.get(Order, "SHP-LATE-1").payment_status == "needs_refund"
+    assert PaymentWebhookEvent.query.filter_by(reference="PAY-LATE-1").count() == 1
+    assert AuditLog.query.filter_by(action="order.late_payment_needs_refund", target_id="SHP-LATE-1").count() == 1
+
+
+def test_conflicting_success_after_reversal_logs_alert(ctx, monkeypatch):
+    from app.models import AuditLog
+
+    monkeypatch.setenv("PAYSTACK_SECRET_KEY", "sk_test_conflict_secret")
+    c = ctx["client"]
+    r_ok = c.post(
+        "/api/rider/withdrawals",
+        json={"amount": 2000, "bankAccountId": ctx["bank_id"]},
+        headers={**ctx["rider_headers"], "Idempotency-Key": "idk-conflict"},
+    )
+    payout = r_ok.get_json()["payout"]
+    with patch("app.features.admin.routes.initiate_transfer") as mock_t:
+        mock_t.return_value = {"transferCode": "TRF_CF", "status": "processing"}
+        c.post(f"/api/admin/rider-payouts/{payout['id']}/approve", headers=ctx["admin_headers"])
+
+    def send_wh(ev_name, status, ev_id):
+        body = json.dumps({
+            "event": ev_name,
+            "data": {"id": ev_id, "reference": payout["reference"], "status": status},
+        }).encode("utf-8")
+        sig = hmac.new(b"sk_test_conflict_secret", body, hashlib.sha512).hexdigest()
+        return c.post(
+            "/api/payments/webhook",
+            data=body,
+            headers={"Content-Type": "application/json", "x-paystack-signature": sig},
+        )
+
+    assert send_wh("transfer.reversed", "reversed", 101).status_code == 200
+    r_conf = send_wh("transfer.success", "success", 102)
+    assert r_conf.status_code == 200
+    assert r_conf.get_json()["conflict"] is True
+    assert AuditLog.query.filter_by(action="rider.payout_conflict_double_pay_risk", target_id=payout["id"]).count() == 1
+
+    # Reconciliation must stay healthy after refund (no double-count)
+    r_rec = c.get("/api/admin/rider-wallet/reconcile", headers=ctx["admin_headers"])
+    assert r_rec.status_code == 200
+    assert r_rec.get_json()["healthy"] is True
+
+
+def test_real_initiate_transfer_response_classification(monkeypatch):
+    from unittest.mock import MagicMock
+    from app.services.paystack_transfers import PaystackRejected, initiate_transfer
+
+    monkeypatch.setenv("PAYSTACK_SECRET_KEY", "sk_test_real_helper")
+
+    # Malformed JSON -> RuntimeError (NEVER PaystackRejected)
+    bad_json = MagicMock(status_code=200, ok=True, content=b"{not-json")
+    bad_json.json.side_effect = ValueError("No JSON")
+    with patch("app.services.paystack_transfers.requests.post", return_value=bad_json):
+        with pytest.raises(RuntimeError):
+            initiate_transfer(amount_ngn=1000, recipient_code="RCP_1", reference="R1", reason="t")
+
+    # 500 error -> RuntimeError
+    srv_err = MagicMock(status_code=500, ok=False, content=b'{"status":false,"message":"boom"}')
+    srv_err.json.return_value = {"status": False, "message": "boom"}
+    with patch("app.services.paystack_transfers.requests.post", return_value=srv_err):
+        with pytest.raises(RuntimeError):
+            initiate_transfer(amount_ngn=1000, recipient_code="RCP_1", reference="R2", reason="t")
+
+    # 400 duplicate reference -> RuntimeError (might already exist on Paystack)
+    dup_err = MagicMock(status_code=400, ok=False, content=b'{"status":false,"message":"Duplicate transfer reference"}')
+    dup_err.json.return_value = {"status": False, "message": "Duplicate transfer reference"}
+    with patch("app.services.paystack_transfers.requests.post", return_value=dup_err):
+        with pytest.raises(RuntimeError):
+            initiate_transfer(amount_ngn=1000, recipient_code="RCP_1", reference="R3", reason="t")
+
+    # 400 insufficient balance -> PaystackRejected (definitively never sent)
+    rej_err = MagicMock(status_code=400, ok=False, content=b'{"status":false,"message":"Your balance is not enough"}')
+    rej_err.json.return_value = {"status": False, "message": "Your balance is not enough"}
+    with patch("app.services.paystack_transfers.requests.post", return_value=rej_err):
+        with pytest.raises(PaystackRejected):
+            initiate_transfer(amount_ngn=1000, recipient_code="RCP_1", reference="R4", reason="t")
+
+
+def test_sweep_stamps_verified_at_on_failed_verify(ctx):
+    c = ctx["client"]
+    r_ok = c.post(
+        "/api/rider/withdrawals",
+        json={"amount": 1500, "bankAccountId": ctx["bank_id"]},
+        headers={**ctx["rider_headers"], "Idempotency-Key": "idk-sweep-stamp"},
+    )
+    pid = r_ok.get_json()["payout"]["id"]
+    with patch("app.features.admin.routes.initiate_transfer") as mock_t:
+        mock_t.return_value = {"transferCode": "TRF_SW", "status": "processing"}
+        c.post(f"/api/admin/rider-payouts/{pid}/approve", headers=ctx["admin_headers"])
+
+    assert db.session.get(RiderPayout, pid).verified_at is None
+    with patch("app.features.admin.routes.verify_transfer", return_value=None):
+        r_sw = c.post("/api/admin/payments/reconcile-pending", headers=ctx["admin_headers"])
+        assert r_sw.status_code == 200
+        assert r_sw.get_json()["checkedPayouts"] == 1
+    assert db.session.get(RiderPayout, pid).verified_at is not None

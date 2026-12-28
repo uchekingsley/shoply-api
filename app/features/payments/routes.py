@@ -1,6 +1,7 @@
 from datetime import datetime, timezone
 import hashlib
 import hmac
+import logging
 import os
 import time
 import uuid
@@ -10,8 +11,9 @@ from flask_jwt_extended import get_jwt_identity, jwt_required
 from sqlalchemy.exc import IntegrityError
 
 from app.extensions import db, limiter
-from app.models import Order, PaymentWebhookEvent, RiderPayout, RiderProfile, RiderTransaction, User
+from app.models import AuditLog, Order, PaymentWebhookEvent, RiderPayout, RiderProfile, RiderTransaction, User
 
+logger = logging.getLogger(__name__)
 payments_bp = Blueprint("payments", __name__)
 
 PAYSTACK_INIT_URL = "https://api.paystack.co/transaction/initialize"
@@ -204,14 +206,41 @@ def paystack_webhook():
             .with_for_update()
             .first()
         )
-        if order and order.payment_status == "pending" and order.status not in ("Cancelled", "Expired"):
-            if (
-                tx_data.get("currency") == "NGN"
-                and int(tx_data.get("amount") or 0) == order.total * 100
-            ):
-                order.payment_status = "paid"
-                db.session.commit()
-                return jsonify({"received": True}), 200
+        valid_amount = (
+            order
+            and tx_data.get("currency") == "NGN"
+            and int(tx_data.get("amount") or 0) == order.total * 100
+        )
+        if valid_amount and order.payment_status == "pending" and order.status not in ("Cancelled", "Expired"):
+            order.payment_status = "paid"
+            db.session.commit()
+            return jsonify({"received": True}), 200
+        if valid_amount and (
+            order.status in ("Cancelled", "Expired") or order.payment_status == "failed"
+        ):
+            order.payment_status = "needs_refund"
+            db.session.add(
+                AuditLog(
+                    id=f"aud-{uuid.uuid4().hex[:10]}",
+                    admin_id="system:paystack_webhook",
+                    action="order.late_payment_needs_refund",
+                    target_type="order",
+                    target_id=order.id,
+                    details={
+                        "reference": reference,
+                        "orderStatus": order.status,
+                        "amount": order.total,
+                    },
+                )
+            )
+            logger.warning(
+                "Late Paystack charge.success on %s order %s (ref=%s); flagged needs_refund.",
+                order.status,
+                order.id,
+                reference,
+            )
+            db.session.commit()
+            return jsonify({"received": True, "needsRefund": True}), 200
         db.session.rollback()
         return jsonify({"received": True, "ignored": True}), 200
     elif event_name == "transfer.success" and reference:
@@ -234,6 +263,30 @@ def paystack_webhook():
                 rtx.status = "completed"
             db.session.commit()
             return jsonify({"received": True}), 200
+        if payout and payout.status in ("failed", "reversed", "rejected"):
+            db.session.add(
+                AuditLog(
+                    id=f"aud-{uuid.uuid4().hex[:10]}",
+                    admin_id="system:paystack_webhook",
+                    action="rider.payout_conflict_double_pay_risk",
+                    target_type="rider_payout",
+                    target_id=payout.id,
+                    details={
+                        "reference": reference,
+                        "localStatus": payout.status,
+                        "providerEvent": event_name,
+                        "amount": payout.amount,
+                    },
+                )
+            )
+            logger.critical(
+                "CONFLICT: transfer.success received for already %s payout %s (ref=%s). Possible double pay!",
+                payout.status,
+                payout.id,
+                reference,
+            )
+            db.session.commit()
+            return jsonify({"received": True, "conflict": True}), 200
         db.session.rollback()
         return jsonify({"received": True, "ignored": True}), 200
     elif event_name in ("transfer.failed", "transfer.reversed") and reference:

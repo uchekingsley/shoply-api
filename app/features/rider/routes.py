@@ -560,11 +560,17 @@ def compute_rider_ledger(user_id: str) -> dict:
     pending_earnings = sum(
         t.amount for t in txs if t.type in ("earning", "bonus") and t.status == "processing"
     )
+    refund_refs = {
+        t.reference for t in txs if t.type == "refund" and t.status != "failed"
+    }
     credits = sum(
         t.amount for t in txs if t.type in ("earning", "bonus", "refund") and t.status != "failed"
     )
     debits = sum(
-        t.amount for t in txs if t.type in ("withdrawal", "deduction") and t.status != "failed"
+        t.amount
+        for t in txs
+        if t.type in ("withdrawal", "deduction")
+        and (t.status != "failed" or f"REV-{t.reference}" in refund_refs)
     )
     ledger_balance = credits - debits
 

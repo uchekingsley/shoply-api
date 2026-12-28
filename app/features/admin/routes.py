@@ -1,10 +1,13 @@
 from datetime import datetime, timedelta, timezone
 from functools import wraps
+import logging
 import os
 import secrets
 import uuid
 from flask import Blueprint, jsonify, request
 from flask_jwt_extended import get_jwt_identity, jwt_required
+
+logger = logging.getLogger(__name__)
 
 from app.extensions import db
 from app.features.auth.routes import EMAIL_REGEX
@@ -816,8 +819,34 @@ def _apply_transfer_outcome(payout: RiderPayout, tx_data: dict) -> str:
     """Apply a verified Paystack transfer outcome idempotently to a locked payout row."""
     now = datetime.now(timezone.utc)
     provider_status = str(tx_data.get("status") or "").lower()
-    payout.provider_status = provider_status[:40] if provider_status else None
+    if provider_status:
+        payout.provider_status = provider_status[:40]
     payout.verified_at = now
+
+    # Conflicting outcome: provider says success for a payout we already refunded/rejected
+    if provider_status == "success" and payout.status in ("failed", "reversed", "rejected"):
+        db.session.add(
+            AuditLog(
+                id=f"aud-{uuid.uuid4().hex[:10]}",
+                admin_id="system:paystack_verify",
+                action="rider.payout_conflict_double_pay_risk",
+                target_type="rider_payout",
+                target_id=payout.id,
+                details={
+                    "reference": payout.reference,
+                    "localStatus": payout.status,
+                    "providerStatus": provider_status,
+                    "amount": payout.amount,
+                },
+            )
+        )
+        logger.critical(
+            "CONFLICT: Paystack reports success for already %s payout %s (ref=%s).",
+            payout.status,
+            payout.id,
+            payout.reference,
+        )
+        return payout.status
 
     # Allow processing -> success | failed | reversed, AND success -> reversed
     if payout.status == "processing" and provider_status == "success":
@@ -925,7 +954,8 @@ def admin_approve_rider_payout(payout_id: str):
             reason=f"Shoply Rider Payout ({payout_reference})",
         )
     except PaystackRejected as exc:
-        # Definitive 4xx rejection from Paystack (transfer was never sent) -> refund safely
+        # Double-check Paystack before refunding: if transfer exists, apply outcome instead of refunding!
+        existing_tx = verify_transfer(payout_reference)
         locked = (
             db.session.query(RiderPayout)
             .filter_by(id=payout_id)
@@ -933,6 +963,18 @@ def admin_approve_rider_payout(payout_id: str):
             .with_for_update()
             .first()
         )
+        if existing_tx and locked:
+            try:
+                _apply_transfer_outcome(locked, existing_tx)
+                db.session.commit()
+            except RuntimeError as refund_exc:
+                db.session.rollback()
+                return jsonify({"error": str(refund_exc)}), 500
+            return jsonify({
+                "error": str(exc),
+                "message": "Transfer found on Paystack; applied verified outcome instead of auto-refunding.",
+                "payout": locked.to_dict(),
+            }), 202
         if locked and locked.status == "processing":
             try:
                 locked.status = "failed"
@@ -953,6 +995,7 @@ def admin_approve_rider_payout(payout_id: str):
             "payout": locked.to_dict() if locked else processing_snapshot,
         }), 400
     except Exception as exc:
+        logger.exception("Ambiguous Paystack transfer error for payout %s (ref=%s)", payout_id, payout_reference)
         # Timeout, 5xx, malformed JSON, duplicate reference, or unexpected error -> NEVER auto-refund!
         return jsonify({
             "error": str(exc),
@@ -1124,12 +1167,11 @@ def admin_reconcile_pending_payments():
     order_targets = [
         (o.id, o.payment_reference, o.total)
         for o in Order.query.filter(
-            Order.payment_status == "pending",
+            Order.payment_status.in_(("pending", "failed")),
             Order.payment_reference.isnot(None),
-            Order.status.notin_(("Cancelled", "Expired")),
         )
-        .order_by(Order.created_at.asc())
-        .limit(50)
+        .order_by(Order.created_at.desc())
+        .limit(100)
         .all()
     ]
     db.session.commit()  # Release read transaction before external HTTP calls
@@ -1139,23 +1181,29 @@ def admin_reconcile_pending_payments():
     for pid, reference in payout_targets:
         checked_payouts += 1
         tx_data = verify_transfer(reference)
+        locked = (
+            db.session.query(RiderPayout)
+            .filter_by(id=pid)
+            .populate_existing()
+            .with_for_update()
+            .first()
+        )
+        if not locked:
+            db.session.rollback()
+            continue
         if tx_data:
-            locked = (
-                db.session.query(RiderPayout)
-                .filter_by(id=pid)
-                .populate_existing()
-                .with_for_update()
-                .first()
-            )
-            if locked:
-                try:
-                    before = locked.status
-                    after = _apply_transfer_outcome(locked, tx_data)
-                    if before != after:
-                        resolved_payouts += 1
-                    db.session.commit()
-                except RuntimeError:
-                    db.session.rollback()
+            try:
+                before = locked.status
+                after = _apply_transfer_outcome(locked, tx_data)
+                if before != after:
+                    resolved_payouts += 1
+                db.session.commit()
+            except RuntimeError:
+                db.session.rollback()
+        else:
+            # Rotate failed checks to the back of the queue so they don't starve newer payouts
+            locked.verified_at = datetime.now(timezone.utc)
+            db.session.commit()
 
     checked_orders = 0
     resolved_orders = 0
@@ -1171,22 +1219,42 @@ def admin_reconcile_pending_payments():
                 .with_for_update()
                 .first()
             )
-            if (
-                not locked_order
-                or locked_order.payment_status != "pending"
-                or locked_order.status in ("Cancelled", "Expired")
-            ):
+            if not locked_order or locked_order.payment_status not in ("pending", "failed"):
                 db.session.rollback()
                 continue
-            if (
+            valid_amount = (
                 status == "success"
                 and tx_data.get("currency") == "NGN"
                 and int(tx_data.get("amount") or 0) == expected_total * 100
-            ):
+            )
+            if valid_amount and locked_order.status in ("Cancelled", "Expired"):
+                locked_order.payment_status = "needs_refund"
+                db.session.add(
+                    AuditLog(
+                        id=f"aud-{uuid.uuid4().hex[:10]}",
+                        admin_id="system:reconcile_sweep",
+                        action="order.late_payment_needs_refund",
+                        target_type="order",
+                        target_id=locked_order.id,
+                        details={
+                            "reference": pay_ref,
+                            "orderStatus": locked_order.status,
+                            "amount": expected_total,
+                            "source": "reconcile_sweep",
+                        },
+                    )
+                )
+                resolved_orders += 1
+                db.session.commit()
+            elif valid_amount and locked_order.payment_status == "pending":
                 locked_order.payment_status = "paid"
                 resolved_orders += 1
                 db.session.commit()
-            elif status == "failed":
+            elif valid_amount and locked_order.payment_status == "failed":
+                locked_order.payment_status = "needs_refund"
+                resolved_orders += 1
+                db.session.commit()
+            elif status == "failed" and locked_order.payment_status == "pending":
                 locked_order.payment_status = "failed"
                 resolved_orders += 1
                 db.session.commit()
