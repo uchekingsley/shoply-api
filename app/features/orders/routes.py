@@ -43,32 +43,55 @@ def calculate_nigeria_delivery_fee(state: str) -> int:
 
 
 def expire_stale_pending_orders(minutes: int = 30) -> int:
-    """Cancel unpaid non-COD orders older than `minutes` and restore variation stock."""
+    """Cancel unpaid non-COD orders older than `minutes` and restore variation stock safely."""
     cutoff = datetime.now(timezone.utc) - timedelta(minutes=minutes)
-    stale_orders = Order.query.filter(
-        Order.payment_method != "cod",
-        Order.payment_status == "pending",
-        Order.status == "Processing",
-        Order.created_at < cutoff,
-    ).all()
-
-    if not stale_orders:
+    stale_ids = [
+        row.id
+        for row in Order.query.filter(
+            Order.payment_method != "cod",
+            Order.payment_status == "pending",
+            Order.status == "Processing",
+            Order.created_at < cutoff,
+        ).all()
+    ]
+    if not stale_ids:
         return 0
 
-    for order in stale_orders:
+    expired_count = 0
+    for oid in stale_ids:
+        order = (
+            db.session.query(Order)
+            .filter_by(id=oid)
+            .populate_existing()
+            .with_for_update()
+            .first()
+        )
+        if (
+            not order
+            or order.payment_method == "cod"
+            or order.payment_status != "pending"
+            or order.status != "Processing"
+        ):
+            db.session.rollback()
+            continue
         order.status = "Cancelled"
         order.payment_status = "failed"
         for item in order.items:
             if item.variation_name:
-                variation = ProductVariation.query.filter_by(
-                    product_id=item.product_id, name=item.variation_name
-                ).first()
+                variation = (
+                    db.session.query(ProductVariation)
+                    .filter_by(product_id=item.product_id, name=item.variation_name)
+                    .populate_existing()
+                    .with_for_update()
+                    .first()
+                )
                 if variation:
                     variation.stock += item.quantity
                     variation.is_available = True
+        db.session.commit()
+        expired_count += 1
 
-    db.session.commit()
-    return len(stale_orders)
+    return expired_count
 
 
 @orders_bp.get("")

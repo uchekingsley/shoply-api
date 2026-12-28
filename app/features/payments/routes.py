@@ -45,6 +45,10 @@ def initialize_payment():
 
     if order.payment_status == "paid":
         return jsonify({"error": "This order has already been paid."}), 400
+    if order.status != "Processing" or order.payment_status != "pending":
+        return jsonify({
+            "error": f"Cannot initialize payment for order in status '{order.status}' (payment: '{order.payment_status}')."
+        }), 400
 
     secret_key = os.getenv("PAYSTACK_SECRET_KEY", "").strip()
     if not secret_key:
@@ -79,7 +83,7 @@ def initialize_payment():
     try:
         resp = requests.post(PAYSTACK_INIT_URL, json=payload, headers=headers, timeout=10)
         res_data = resp.json()
-    except requests.RequestException:
+    except (requests.RequestException, ValueError):
         return jsonify({"error": "Unable to reach Paystack. Please try again."}), 502
 
     if not resp.ok or not res_data.get("status"):

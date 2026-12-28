@@ -705,3 +705,108 @@ def test_email_change_requires_current_password(ctx):
     )
     assert r_ok.status_code == 200
     assert db.session.get(User, ctx["rider_id"]).email == "new-rider@shoply.ng"
+
+
+def test_initialize_payment_blocks_non_pending_and_handles_bad_json(ctx, monkeypatch):
+    from unittest.mock import MagicMock
+
+    monkeypatch.setenv("PAYSTACK_SECRET_KEY", "sk_test_init_secret")
+    o_canc = Order(
+        id="SHP-INIT-CANC",
+        user_id=ctx["cust_id"],
+        status="Cancelled",
+        payment_method="card",
+        payment_label="Paystack Card",
+        payment_status="pending",
+        payment_reference="PAY-INIT-1",
+        delivery_address_snapshot={"streetAddress": "10 Test Road"},
+        subtotal=5000,
+        delivery_fee=2500,
+        total=7500,
+    )
+    o_ref = Order(
+        id="SHP-INIT-REF",
+        user_id=ctx["cust_id"],
+        status="Processing",
+        payment_method="card",
+        payment_label="Paystack Card",
+        payment_status="needs_refund",
+        payment_reference="PAY-INIT-2",
+        delivery_address_snapshot={"streetAddress": "10 Test Road"},
+        subtotal=5000,
+        delivery_fee=2500,
+        total=7500,
+    )
+    o_ok = Order(
+        id="SHP-INIT-OK",
+        user_id=ctx["cust_id"],
+        status="Processing",
+        payment_method="card",
+        payment_label="Paystack Card",
+        payment_status="pending",
+        delivery_address_snapshot={"streetAddress": "10 Test Road"},
+        subtotal=5000,
+        delivery_fee=2500,
+        total=7500,
+    )
+    db.session.add_all([o_canc, o_ref, o_ok])
+    db.session.commit()
+
+    r1 = ctx["client"].post(
+        "/api/payments/initialize", json={"orderId": "SHP-INIT-CANC"}, headers=ctx["cust_headers"]
+    )
+    assert r1.status_code == 400
+    r2 = ctx["client"].post(
+        "/api/payments/initialize", json={"orderId": "SHP-INIT-REF"}, headers=ctx["cust_headers"]
+    )
+    assert r2.status_code == 400
+
+    bad_json = MagicMock(ok=True)
+    bad_json.json.side_effect = ValueError("Malformed JSON")
+    with patch("app.features.payments.routes.requests.post", return_value=bad_json):
+        r3 = ctx["client"].post(
+            "/api/payments/initialize", json={"orderId": "SHP-INIT-OK"}, headers=ctx["cust_headers"]
+        )
+        assert r3.status_code == 502
+
+
+def test_delete_bank_blocked_while_payout_active(ctx):
+    c = ctx["client"]
+    r_ok = c.post(
+        "/api/rider/withdrawals",
+        json={"amount": 1500, "bankAccountId": ctx["bank_id"]},
+        headers={**ctx["rider_headers"], "Idempotency-Key": "idk-del-bank"},
+    )
+    assert r_ok.status_code == 201
+
+    r_del = c.delete(f"/api/rider/banks/{ctx['bank_id']}", headers=ctx["rider_headers"])
+    assert r_del.status_code == 409
+
+
+def test_bank_otp_fails_closed_in_prod_and_invalidates_old(ctx, monkeypatch):
+    c = ctx["client"]
+    rh = ctx["rider_headers"]
+
+    # Production without RESEND_API_KEY MUST still require OTP
+    monkeypatch.setenv("FLASK_ENV", "production")
+    monkeypatch.delenv("RESEND_API_KEY", raising=False)
+    r_fail = c.post(
+        "/api/rider/banks",
+        json={
+            "bankCode": "058",
+            "bankName": "GTBank",
+            "accountNumber": "9876543210",
+            "accountName": "Test Rider",
+        },
+        headers=rh,
+    )
+    assert r_fail.status_code == 400
+
+    # Requesting two OTPs invalidates the first one
+    with patch("app.features.rider.routes.send_otp_email"):
+        assert c.post("/api/rider/banks/request-otp", json={"action": "add_bank"}, headers=rh).status_code == 200
+        assert c.post("/api/rider/banks/request-otp", json={"action": "add_bank"}, headers=rh).status_code == 200
+    unused_count = BankChangeOtp.query.filter_by(
+        rider_id=ctx["rider_id"], action="add_bank", used_at=None
+    ).count()
+    assert unused_count == 1

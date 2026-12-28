@@ -447,7 +447,13 @@ def update_delivery_status(delivery_id: str):
 def complete_delivery(delivery_id: str):
     """Verify the customer's 4-digit delivery PIN and mark the delivery completed."""
     user_id = get_jwt_identity()
-    delivery = DeliveryAssignment.query.filter_by(id=delivery_id, rider_id=user_id).first()
+    delivery = (
+        db.session.query(DeliveryAssignment)
+        .filter_by(id=delivery_id, rider_id=user_id)
+        .populate_existing()
+        .with_for_update()
+        .first()
+    )
     if not delivery:
         return jsonify({"error": "Delivery assignment not found."}), 404
     if delivery.status == "delivered":
@@ -467,7 +473,7 @@ def complete_delivery(delivery_id: str):
     if pod_path and not _is_owned_storage_path(user_id, pod_path):
         return jsonify({"error": "Invalid proof-of-delivery storage path."}), 400
 
-    if not pin or pin != delivery.delivery_pin:
+    if not pin or not secrets.compare_digest(pin, delivery.delivery_pin or ""):
         delivery.pin_attempts += 1
         db.session.commit()
         if delivery.pin_attempts >= MAX_PIN_ATTEMPTS:
@@ -487,6 +493,7 @@ def complete_delivery(delivery_id: str):
     profile = (
         db.session.query(RiderProfile)
         .filter_by(user_id=user_id)
+        .populate_existing()
         .with_for_update()
         .first()
     )
@@ -499,6 +506,7 @@ def complete_delivery(delivery_id: str):
                 rider_id=user_id,
                 type="earning",
                 amount=delivery.rider_fee,
+                currency="NGN",
                 balance_after=profile.wallet_balance,
                 title=f"Delivery #{delivery.order_id[:8].upper()}",
                 reference=delivery.id,
@@ -517,7 +525,11 @@ def complete_delivery(delivery_id: str):
             category="order",
         )
 
-    db.session.commit()
+    try:
+        db.session.commit()
+    except IntegrityError:
+        db.session.rollback()
+        return jsonify({"error": "Delivery earning has already been recorded."}), 409
     return jsonify({"delivery": delivery.to_dict(include_pin=False)}), 200
 
 
@@ -731,13 +743,17 @@ def request_bank_change_otp():
     if action not in ("add_bank", "set_default"):
         return jsonify({"error": "Invalid action. Allowed: add_bank, set_default."}), 400
 
+    now = datetime.now(timezone.utc)
+    BankChangeOtp.query.filter_by(rider_id=user_id, action=action, used_at=None).update(
+        {"used_at": now}
+    )
     code = f"{secrets.randbelow(900000) + 100000}"
     record = BankChangeOtp(
         id=f"botp-{uuid.uuid4().hex[:10]}",
         rider_id=user_id,
         action=action,
         code_hash=_hash_otp(code),
-        expires_at=datetime.now(timezone.utc) + timedelta(minutes=10),
+        expires_at=now + timedelta(minutes=10),
     )
     db.session.add(record)
     db.session.commit()
@@ -787,12 +803,13 @@ def add_rider_bank():
     if len(account_number) != 10 or not account_number.isdigit():
         return jsonify({"error": "Account number must be 10 digits."}), 400
 
-    # Require email OTP when RESEND_API_KEY is configured or an OTP was explicitly requested
+    # Fail closed in production or when RESEND_API_KEY is configured / OTP requested
     has_active_otp = (
         BankChangeOtp.query.filter_by(rider_id=user_id, action="add_bank", used_at=None).first()
         is not None
     )
-    if os.getenv("RESEND_API_KEY", "").strip() or has_active_otp or otp_code:
+    is_prod = os.getenv("FLASK_ENV", "").strip().lower() == "production"
+    if is_prod or os.getenv("RESEND_API_KEY", "").strip() or has_active_otp or otp_code:
         ok, err_msg = _verify_bank_change_otp(user_id, "add_bank", otp_code)
         if not ok:
             return jsonify({"error": err_msg}), 400
@@ -866,6 +883,15 @@ def delete_rider_bank(bank_id: str):
     if not account:
         return jsonify({"error": "Bank account not found."}), 404
 
+    active_payout = RiderPayout.query.filter(
+        RiderPayout.bank_account_id == bank_id,
+        RiderPayout.status.in_(("requested", "processing")),
+    ).first()
+    if active_payout:
+        return jsonify({
+            "error": "Cannot delete a bank account with a pending or processing withdrawal."
+        }), 409
+
     was_default = account.is_default
     db.session.delete(account)
     db.session.flush()
@@ -884,7 +910,7 @@ def delete_rider_bank(bank_id: str):
 @rider_bp.patch("/banks/<bank_id>/default")
 @rider_required
 def set_default_rider_bank(bank_id: str):
-    """Mark one of the rider's saved bank accounts as default (OTP-protected when email OTP enabled)."""
+    """Mark one of the rider's saved bank accounts as default (OTP-protected)."""
     user_id = get_jwt_identity()
     account = RiderBankAccount.query.filter_by(id=bank_id, rider_id=user_id).first()
     if not account:
@@ -896,7 +922,8 @@ def set_default_rider_bank(bank_id: str):
         BankChangeOtp.query.filter_by(rider_id=user_id, action="set_default", used_at=None).first()
         is not None
     )
-    if os.getenv("RESEND_API_KEY", "").strip() or has_active_otp or otp_code:
+    is_prod = os.getenv("FLASK_ENV", "").strip().lower() == "production"
+    if is_prod or os.getenv("RESEND_API_KEY", "").strip() or has_active_otp or otp_code:
         ok, err_msg = _verify_bank_change_otp(user_id, "set_default", otp_code)
         if not ok:
             return jsonify({"error": err_msg}), 400
