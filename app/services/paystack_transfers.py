@@ -143,3 +143,52 @@ def initiate_transfer(
     except requests.RequestException as exc:
         raise RuntimeError("Unable to reach Paystack for payout.") from exc
 
+
+def calculate_paystack_transfer_fee(amount_ngn: int) -> int:
+    """Official Paystack Nigeria NGN bank transfer fee tiers (covered by rider)."""
+    if amount_ngn <= 5000:
+        return 10
+    if amount_ngn <= 50000:
+        return 25
+    return 50
+
+
+def verify_transfer(reference: str) -> dict | None:
+    """Verify a Paystack transfer status by reference via GET /transfer/verify/:reference."""
+    key = _secret_key()
+    if not key:
+        return None
+    try:
+        resp = requests.get(
+            f"{PAYSTACK_BASE}/transfer/verify/{reference}",
+            headers=_headers(key),
+            timeout=10,
+        )
+        data = resp.json() if resp.content else {}
+        if not resp.ok or not data.get("status"):
+            return None
+        return data.get("data") or None
+    except requests.RequestException:
+        logger.warning("Unable to reach Paystack to verify transfer %s", reference)
+        return None
+
+
+def verify_transaction(reference: str) -> dict | None:
+    """Verify a Paystack order payment by reference via GET /transaction/verify/:reference."""
+    key = _secret_key()
+    if not key:
+        return None
+    try:
+        resp = requests.get(
+            f"{PAYSTACK_BASE}/transaction/verify/{reference}",
+            headers=_headers(key),
+            timeout=10,
+        )
+        data = resp.json() if resp.content else {}
+        if not resp.ok or not data.get("status"):
+            return None
+        return data.get("data") or None
+    except requests.RequestException:
+        logger.warning("Unable to reach Paystack to verify transaction %s", reference)
+        return None
+

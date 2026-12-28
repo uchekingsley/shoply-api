@@ -135,6 +135,15 @@ class DeliveryAssignment(db.Model):
 
 class RiderTransaction(db.Model):
     __tablename__ = "rider_transactions"
+    __table_args__ = (
+        db.Index(
+            "uq_rider_earning_per_delivery",
+            "delivery_id",
+            unique=True,
+            postgresql_where=db.text("type = 'earning' AND delivery_id IS NOT NULL"),
+            sqlite_where=db.text("type = 'earning' AND delivery_id IS NOT NULL"),
+        ),
+    )
 
     id = db.Column(db.String(64), primary_key=True)
     rider_id = db.Column(
@@ -147,9 +156,10 @@ class RiderTransaction(db.Model):
         db.String(24), nullable=False
     )  # earning | bonus | deduction | withdrawal | refund
     amount = db.Column(db.Integer, nullable=False)  # NGN
+    currency = db.Column(db.String(3), default="NGN", nullable=False)
     balance_after = db.Column(db.Integer, nullable=False)
     title = db.Column(db.String(160), nullable=False)
-    reference = db.Column(db.String(100), nullable=False, index=True)
+    reference = db.Column(db.String(100), unique=True, nullable=False, index=True)
     delivery_id = db.Column(
         db.String(64),
         db.ForeignKey("delivery_assignments.id", ondelete="SET NULL"),
@@ -168,6 +178,7 @@ class RiderTransaction(db.Model):
             "riderId": self.rider_id,
             "type": self.type,
             "amount": self.amount,
+            "currency": self.currency,
             "balanceAfter": self.balance_after,
             "title": self.title,
             "reference": self.reference,
@@ -175,6 +186,15 @@ class RiderTransaction(db.Model):
             "status": self.status,
             "createdAt": self.created_at.isoformat(),
         }
+
+
+def _mask_account_number(account_number: str | None) -> str | None:
+    if not account_number:
+        return None
+    clean = account_number.strip()
+    if len(clean) <= 4:
+        return clean
+    return f"{'*' * (len(clean) - 4)}{clean[-4:]}"
 
 
 class RiderBankAccount(db.Model):
@@ -203,7 +223,8 @@ class RiderBankAccount(db.Model):
             "riderId": self.rider_id,
             "bankCode": self.bank_code,
             "bankName": self.bank_name,
-            "accountNumber": self.account_number,
+            "accountNumber": _mask_account_number(self.account_number),
+            "accountNumberLast4": self.account_number[-4:] if self.account_number else None,
             "accountName": self.account_name,
             "isDefault": self.is_default,
             "createdAt": self.created_at.isoformat(),
@@ -225,14 +246,20 @@ class RiderPayout(db.Model):
         db.ForeignKey("rider_bank_accounts.id", ondelete="SET NULL"),
         nullable=True,
     )
-    amount = db.Column(db.Integer, nullable=False)  # NGN
-    fee = db.Column(db.Integer, default=0, nullable=False)
+    amount = db.Column(db.Integer, nullable=False)  # Gross NGN deducted from wallet
+    fee = db.Column(db.Integer, default=0, nullable=False)  # Paystack transfer fee covered by rider
+    net_amount = db.Column(db.Integer, default=0, nullable=False)  # Amount sent to rider bank
     status = db.Column(
-        db.String(24), default="processing", nullable=False
-    )  # processing | success | failed | reversed
+        db.String(24), default="requested", nullable=False
+    )  # requested | processing | success | failed | reversed | rejected
     idempotency_key = db.Column(db.String(100), unique=True, nullable=False, index=True)
     reference = db.Column(db.String(100), unique=True, nullable=False, index=True)
     paystack_transfer_code = db.Column(db.String(80), nullable=True)
+    provider_status = db.Column(db.String(40), nullable=True)
+    verified_at = db.Column(db.DateTime, nullable=True)
+    approved_by = db.Column(db.String(64), nullable=True)
+    approved_at = db.Column(db.DateTime, nullable=True)
+    rejection_reason = db.Column(db.Text, nullable=True)
     failure_reason = db.Column(db.Text, nullable=True)
     processed_at = db.Column(db.DateTime, nullable=True)
     created_at = db.Column(
@@ -247,15 +274,65 @@ class RiderPayout(db.Model):
             "riderId": self.rider_id,
             "bankAccountId": self.bank_account_id,
             "bankName": self.bank_account.bank_name if self.bank_account else None,
-            "accountNumber": self.bank_account.account_number if self.bank_account else None,
+            "accountNumber": (
+                _mask_account_number(self.bank_account.account_number)
+                if self.bank_account
+                else None
+            ),
+            "accountNumberLast4": (
+                self.bank_account.account_number[-4:]
+                if self.bank_account and self.bank_account.account_number
+                else None
+            ),
             "amount": self.amount,
             "fee": self.fee,
+            "netAmount": self.net_amount if self.net_amount else max(self.amount - self.fee, 0),
             "status": self.status,
             "reference": self.reference,
+            "providerStatus": self.provider_status,
+            "verifiedAt": self.verified_at.isoformat() if self.verified_at else None,
+            "approvedBy": self.approved_by,
+            "approvedAt": self.approved_at.isoformat() if self.approved_at else None,
+            "rejectionReason": self.rejection_reason,
             "failureReason": self.failure_reason,
             "processedAt": self.processed_at.isoformat() if self.processed_at else None,
             "createdAt": self.created_at.isoformat(),
         }
+
+
+class PaymentWebhookEvent(db.Model):
+    __tablename__ = "payment_webhook_events"
+
+    id = db.Column(db.String(64), primary_key=True)
+    provider = db.Column(db.String(32), default="paystack", nullable=False)
+    event_key = db.Column(db.String(128), unique=True, nullable=False, index=True)
+    event_type = db.Column(db.String(64), nullable=False)
+    reference = db.Column(db.String(100), nullable=True, index=True)
+    status = db.Column(db.String(24), default="processed", nullable=False)  # processed | ignored | failed
+    summary = db.Column(db.JSON, nullable=True)
+    received_at = db.Column(
+        db.DateTime, default=lambda: datetime.now(timezone.utc), nullable=False
+    )
+
+
+class BankChangeOtp(db.Model):
+    __tablename__ = "bank_change_otps"
+
+    id = db.Column(db.String(64), primary_key=True)
+    rider_id = db.Column(
+        db.String(64),
+        db.ForeignKey("users.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    action = db.Column(db.String(32), nullable=False)  # add_bank | set_default
+    code_hash = db.Column(db.String(128), nullable=False)
+    expires_at = db.Column(db.DateTime, nullable=False)
+    attempts = db.Column(db.Integer, default=0, nullable=False)
+    used_at = db.Column(db.DateTime, nullable=True)
+    created_at = db.Column(
+        db.DateTime, default=lambda: datetime.now(timezone.utc), nullable=False
+    )
 
 
 class RiderSupportTicket(db.Model):

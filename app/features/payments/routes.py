@@ -7,9 +7,10 @@ import uuid
 import requests
 from flask import Blueprint, jsonify, request
 from flask_jwt_extended import get_jwt_identity, jwt_required
+from sqlalchemy.exc import IntegrityError
 
 from app.extensions import db, limiter
-from app.models import Order, RiderPayout, RiderProfile, RiderTransaction, User
+from app.models import Order, PaymentWebhookEvent, RiderPayout, RiderProfile, RiderTransaction, User
 
 payments_bp = Blueprint("payments", __name__)
 
@@ -163,9 +164,37 @@ def paystack_webhook():
         return jsonify({"error": "Invalid signature."}), 401
 
     event = request.get_json(silent=True) or {}
-    event_name = event.get("event")
+    event_name = event.get("event") or "unknown"
     tx_data = event.get("data") or {}
     reference = tx_data.get("reference")
+    now = datetime.now(timezone.utc)
+
+    event_key = hashlib.sha256(
+        f"{event_name}:{reference or ''}:{tx_data.get('status') or ''}:{tx_data.get('id') or ''}".encode(
+            "utf-8"
+        )
+    ).hexdigest()
+    webhook_log = PaymentWebhookEvent(
+        id=f"whe-{uuid.uuid4().hex[:10]}",
+        provider="paystack",
+        event_key=event_key,
+        event_type=str(event_name)[:64],
+        reference=str(reference)[:100] if reference else None,
+        status="processed",
+        summary={
+            "status": tx_data.get("status"),
+            "currency": tx_data.get("currency"),
+            "amount": tx_data.get("amount"),
+            "transferCode": tx_data.get("transfer_code"),
+        },
+        received_at=now,
+    )
+    db.session.add(webhook_log)
+    try:
+        db.session.flush()
+    except IntegrityError:
+        db.session.rollback()
+        return jsonify({"received": True, "duplicate": True}), 200
 
     if event_name == "charge.success":
         order = Order.query.filter_by(payment_reference=reference).first()
@@ -175,7 +204,9 @@ def paystack_webhook():
                 and int(tx_data.get("amount") or 0) == order.total * 100
             ):
                 order.payment_status = "paid"
-                db.session.commit()
+        else:
+            webhook_log.status = "ignored"
+        db.session.commit()
     elif event_name == "transfer.success" and reference:
         payout = (
             db.session.query(RiderPayout)
@@ -185,13 +216,17 @@ def paystack_webhook():
         )
         if payout and payout.status == "processing":
             payout.status = "success"
-            payout.processed_at = datetime.now(timezone.utc)
+            payout.provider_status = str(tx_data.get("status") or "success")[:40]
+            payout.verified_at = now
+            payout.processed_at = now
             rtx = RiderTransaction.query.filter_by(
                 reference=reference, type="withdrawal"
             ).first()
             if rtx:
                 rtx.status = "completed"
-            db.session.commit()
+        else:
+            webhook_log.status = "ignored"
+        db.session.commit()
     elif event_name in ("transfer.failed", "transfer.reversed") and reference:
         payout = (
             db.session.query(RiderPayout)
@@ -201,7 +236,9 @@ def paystack_webhook():
         )
         if payout and payout.status == "processing":
             payout.status = "reversed" if event_name == "transfer.reversed" else "failed"
-            payout.processed_at = datetime.now(timezone.utc)
+            payout.provider_status = str(tx_data.get("status") or payout.status)[:40]
+            payout.verified_at = now
+            payout.processed_at = now
             reason = (
                 tx_data.get("reason")
                 or tx_data.get("gateway_response")
@@ -228,12 +265,18 @@ def paystack_webhook():
                         rider_id=payout.rider_id,
                         type="refund",
                         amount=payout.amount,
+                        currency="NGN",
                         balance_after=profile.wallet_balance,
                         title=f"Reversed withdrawal {payout.reference}",
                         reference=f"REV-{payout.reference}",
                         status="completed",
                     )
                 )
-            db.session.commit()
+        else:
+            webhook_log.status = "ignored"
+        db.session.commit()
+    else:
+        webhook_log.status = "ignored"
+        db.session.commit()
 
     return jsonify({"received": True}), 200

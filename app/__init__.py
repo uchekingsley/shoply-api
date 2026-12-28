@@ -113,6 +113,15 @@ def create_app(config_name: str | None = None) -> Flask:
                 "ALTER TABLE rider_bank_accounts ADD COLUMN IF NOT EXISTS is_default BOOLEAN NOT NULL DEFAULT FALSE",
                 "ALTER TABLE rider_payouts ADD COLUMN IF NOT EXISTS failure_reason TEXT",
                 "ALTER TABLE rider_payouts ADD COLUMN IF NOT EXISTS processed_at TIMESTAMP",
+                "ALTER TABLE rider_payouts ADD COLUMN IF NOT EXISTS net_amount INTEGER NOT NULL DEFAULT 0",
+                "ALTER TABLE rider_payouts ADD COLUMN IF NOT EXISTS provider_status VARCHAR(40)",
+                "ALTER TABLE rider_payouts ADD COLUMN IF NOT EXISTS verified_at TIMESTAMP",
+                "ALTER TABLE rider_payouts ADD COLUMN IF NOT EXISTS approved_by VARCHAR(64)",
+                "ALTER TABLE rider_payouts ADD COLUMN IF NOT EXISTS approved_at TIMESTAMP",
+                "ALTER TABLE rider_payouts ADD COLUMN IF NOT EXISTS rejection_reason TEXT",
+                "ALTER TABLE rider_transactions ADD COLUMN IF NOT EXISTS currency VARCHAR(3) NOT NULL DEFAULT 'NGN'",
+                "CREATE UNIQUE INDEX IF NOT EXISTS uq_rider_transactions_reference ON rider_transactions (reference)",
+                "CREATE UNIQUE INDEX IF NOT EXISTS uq_rider_earning_per_delivery ON rider_transactions (delivery_id) WHERE type = 'earning' AND delivery_id IS NOT NULL",
             ):
                 db.session.execute(text(stmt))
             db.session.commit()

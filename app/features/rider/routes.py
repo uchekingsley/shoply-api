@@ -1,6 +1,9 @@
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from functools import wraps
+import hashlib
 import math
+import os
+import secrets
 import uuid
 from flask import Blueprint, jsonify, request
 from flask_jwt_extended import create_access_token, get_jwt_identity, jwt_required
@@ -8,6 +11,7 @@ from sqlalchemy.exc import IntegrityError
 
 from app.extensions import db, limiter
 from app.models import (
+    BankChangeOtp,
     DeliveryAssignment,
     Order,
     RiderBankAccount,
@@ -19,7 +23,9 @@ from app.models import (
 )
 from app.features.auth.routes import EMAIL_REGEX, PHONE_REGEX, normalize_nigeria_phone
 from app.features.notifications.routes import create_user_notification
+from app.services.notifications_sender import send_otp_email
 from app.services.paystack_transfers import (
+    calculate_paystack_transfer_fee,
     create_transfer_recipient,
     initiate_transfer,
     list_nigerian_banks,
@@ -539,15 +545,105 @@ def report_delivery_issue(delivery_id: str):
     return jsonify({"delivery": delivery.to_dict(include_pin=False)}), 200
 
 
+MIN_WITHDRAWAL_NGN = 500
+DAILY_WITHDRAWAL_LIMIT_NGN = 50000
+
+
+def compute_rider_ledger(user_id: str) -> dict:
+    """Compute authoritative rider financial figures directly from the ledger and payouts."""
+    txs = RiderTransaction.query.filter_by(rider_id=user_id).all()
+    payouts = RiderPayout.query.filter_by(rider_id=user_id).all()
+
+    total_earnings = sum(
+        t.amount for t in txs if t.type in ("earning", "bonus") and t.status == "completed"
+    )
+    pending_earnings = sum(
+        t.amount for t in txs if t.type in ("earning", "bonus") and t.status == "processing"
+    )
+    credits = sum(
+        t.amount for t in txs if t.type in ("earning", "bonus", "refund") and t.status != "failed"
+    )
+    debits = sum(
+        t.amount for t in txs if t.type in ("withdrawal", "deduction") and t.status != "failed"
+    )
+    ledger_balance = credits - debits
+
+    reserved_funds = sum(
+        p.amount for p in payouts if p.status in ("requested", "processing")
+    )
+    successful_withdrawals = sum(p.amount for p in payouts if p.status == "success")
+    failed_withdrawals = sum(
+        p.amount for p in payouts if p.status in ("failed", "reversed", "rejected")
+    )
+
+    start_of_day = datetime.now(timezone.utc).replace(hour=0, minute=0, second=0, microsecond=0)
+    withdrawn_today = sum(
+        p.amount
+        for p in payouts
+        if p.status in ("requested", "processing", "success")
+        and p.created_at.replace(tzinfo=timezone.utc) >= start_of_day
+    )
+    remaining_daily_limit = max(DAILY_WITHDRAWAL_LIMIT_NGN - withdrawn_today, 0)
+
+    return {
+        "ledgerBalance": ledger_balance,
+        "totalEarnings": total_earnings,
+        "pendingEarnings": pending_earnings,
+        "reservedFunds": reserved_funds,
+        "successfulWithdrawals": successful_withdrawals,
+        "failedWithdrawals": failed_withdrawals,
+        "dailyWithdrawalLimit": DAILY_WITHDRAWAL_LIMIT_NGN,
+        "withdrawnToday": withdrawn_today,
+        "remainingDailyLimit": remaining_daily_limit,
+    }
+
+
+def _hash_otp(code: str) -> str:
+    return hashlib.sha256(code.encode("utf-8")).hexdigest()
+
+
+def _verify_bank_change_otp(rider_id: str, action: str, otp_code: str) -> tuple[bool, str | None]:
+    """Verify a 6-digit email OTP for bank account additions or default changes."""
+    code = (otp_code or "").strip()
+    if not code:
+        return False, "Email OTP code is required to change bank account details."
+
+    record = (
+        BankChangeOtp.query.filter_by(rider_id=rider_id, action=action, used_at=None)
+        .order_by(BankChangeOtp.created_at.desc())
+        .first()
+    )
+    if not record:
+        return False, "No active verification code found. Request a new email OTP."
+
+    now = datetime.now(timezone.utc)
+    expires = record.expires_at
+    if expires.tzinfo is None:
+        expires = expires.replace(tzinfo=timezone.utc)
+    if expires < now:
+        return False, "Verification code has expired. Request a new email OTP."
+    if record.attempts >= 5:
+        return False, "Too many invalid OTP attempts. Request a new email OTP."
+
+    if not secrets.compare_digest(_hash_otp(code), record.code_hash):
+        record.attempts += 1
+        db.session.commit()
+        return False, "Invalid email verification code."
+
+    record.used_at = now
+    return True, None
+
+
 @rider_bp.get("/wallet")
 @rider_required
 def get_rider_wallet():
-    """Return the rider's available balance, lifetime earnings, and immutable ledger."""
+    """Return the rider's categorized ledger balances, payout history, and transactions."""
     user_id = get_jwt_identity()
     profile = RiderProfile.query.filter_by(user_id=user_id).first()
     if not profile:
         return jsonify({"error": "Rider profile not found."}), 404
 
+    ledger = compute_rider_ledger(user_id)
     txs = (
         RiderTransaction.query.filter_by(rider_id=user_id)
         .order_by(RiderTransaction.created_at.desc())
@@ -560,11 +656,49 @@ def get_rider_wallet():
         .limit(20)
         .all()
     )
+    available_balance = min(profile.wallet_balance, ledger["ledgerBalance"])
     return jsonify({
-        "walletBalance": profile.wallet_balance,
-        "totalEarnings": profile.total_earnings,
+        "currency": "NGN",
+        "walletBalance": available_balance,
+        "availableBalance": available_balance,
+        **ledger,
         "transactions": [t.to_dict() for t in txs],
         "payouts": [p.to_dict() for p in payouts],
+    }), 200
+
+
+@rider_bp.post("/banks/request-otp")
+@limiter.limit("5 per minute")
+@rider_required
+def request_bank_change_otp():
+    """Send a 6-digit email OTP before adding or changing a payout bank account."""
+    user_id = get_jwt_identity()
+    user = db.session.get(User, user_id)
+    if not user or not user.email:
+        return jsonify({
+            "error": "A verified email address is required on your account to change bank details."
+        }), 400
+
+    data = request.get_json(silent=True) or {}
+    action = (data.get("action") or "add_bank").strip().lower()
+    if action not in ("add_bank", "set_default"):
+        return jsonify({"error": "Invalid action. Allowed: add_bank, set_default."}), 400
+
+    code = f"{secrets.randbelow(900000) + 100000}"
+    record = BankChangeOtp(
+        id=f"botp-{uuid.uuid4().hex[:10]}",
+        rider_id=user_id,
+        action=action,
+        code_hash=_hash_otp(code),
+        expires_at=datetime.now(timezone.utc) + timedelta(minutes=10),
+    )
+    db.session.add(record)
+    db.session.commit()
+    send_otp_email(user.email, code)
+    return jsonify({
+        "sent": True,
+        "action": action,
+        "message": "A 6-digit verification code has been sent to your email address.",
     }), 200
 
 
@@ -578,7 +712,7 @@ def list_supported_banks():
 @rider_bp.get("/banks")
 @rider_required
 def list_rider_banks():
-    """List saved payout bank accounts for the authenticated rider."""
+    """List saved payout bank accounts (masked) for the authenticated rider."""
     user_id = get_jwt_identity()
     accounts = (
         RiderBankAccount.query.filter_by(rider_id=user_id)
@@ -589,6 +723,7 @@ def list_rider_banks():
 
 
 @rider_bp.post("/banks")
+@limiter.limit("10 per minute")
 @rider_required
 def add_rider_bank():
     """Verify and save a Nigerian bank account as a Paystack transfer recipient."""
@@ -598,14 +733,28 @@ def add_rider_bank():
     bank_name = (data.get("bankName") or "").strip()
     account_number = (data.get("accountNumber") or "").strip()
     account_name = (data.get("accountName") or "").strip()
+    otp_code = (data.get("otpCode") or "").strip()
 
     if not bank_code or not bank_name:
         return jsonify({"error": "bankCode and bankName are required."}), 400
     if len(account_number) != 10 or not account_number.isdigit():
         return jsonify({"error": "Account number must be 10 digits."}), 400
 
+    # Require email OTP when RESEND_API_KEY is configured or an OTP was explicitly requested
+    has_active_otp = (
+        BankChangeOtp.query.filter_by(rider_id=user_id, action="add_bank", used_at=None).first()
+        is not None
+    )
+    if os.getenv("RESEND_API_KEY", "").strip() or has_active_otp or otp_code:
+        ok, err_msg = _verify_bank_change_otp(user_id, "add_bank", otp_code)
+        if not ok:
+            return jsonify({"error": err_msg}), 400
+
+    paystack_live = bool(os.getenv("PAYSTACK_SECRET_KEY", "").strip())
     try:
         resolved_name = resolve_bank_account(account_number, bank_code)
+        if paystack_live and not resolved_name:
+            return jsonify({"error": "Could not verify bank account name with Paystack."}), 400
         final_name = resolved_name or account_name
         if not final_name:
             return jsonify({"error": "accountName is required."}), 400
@@ -636,6 +785,7 @@ def add_rider_bank():
 
 
 @rider_bp.get("/banks/resolve")
+@limiter.limit("20 per minute")
 @rider_required
 def resolve_rider_bank():
     """Resolve a Nigerian bank account holder name via Paystack."""
@@ -656,7 +806,7 @@ def resolve_rider_bank():
     return jsonify({
         "accountName": account_name,
         "bankCode": bank_code,
-        "accountNumber": account_number,
+        "accountNumber": f"******{account_number[-4:]}",
     }), 200
 
 
@@ -687,11 +837,22 @@ def delete_rider_bank(bank_id: str):
 @rider_bp.patch("/banks/<bank_id>/default")
 @rider_required
 def set_default_rider_bank(bank_id: str):
-    """Mark one of the rider's saved bank accounts as default."""
+    """Mark one of the rider's saved bank accounts as default (OTP-protected when email OTP enabled)."""
     user_id = get_jwt_identity()
     account = RiderBankAccount.query.filter_by(id=bank_id, rider_id=user_id).first()
     if not account:
         return jsonify({"error": "Bank account not found."}), 404
+
+    data = request.get_json(silent=True) or {}
+    otp_code = (data.get("otpCode") or "").strip()
+    has_active_otp = (
+        BankChangeOtp.query.filter_by(rider_id=user_id, action="set_default", used_at=None).first()
+        is not None
+    )
+    if os.getenv("RESEND_API_KEY", "").strip() or has_active_otp or otp_code:
+        ok, err_msg = _verify_bank_change_otp(user_id, "set_default", otp_code)
+        if not ok:
+            return jsonify({"error": err_msg}), 400
 
     RiderBankAccount.query.filter_by(rider_id=user_id).update({"is_default": False})
     account.is_default = True
@@ -703,7 +864,7 @@ def set_default_rider_bank(bank_id: str):
 @limiter.limit("5 per minute")
 @rider_required
 def create_rider_withdrawal():
-    """Initiate an idempotent NGN payout from the rider's wallet balance."""
+    """Reserve funds for an idempotent withdrawal request awaiting admin approval."""
     user_id = get_jwt_identity()
     data = request.get_json(silent=True) or {}
     idempotency_key = (
@@ -736,10 +897,26 @@ def create_rider_withdrawal():
     except (TypeError, ValueError):
         return jsonify({"error": "amount must be a valid integer."}), 400
 
-    if amount < 500:
-        return jsonify({"error": "Minimum withdrawal is ₦500."}), 400
-    if amount > profile.wallet_balance:
-        return jsonify({"error": "Insufficient wallet balance."}), 400
+    if amount < MIN_WITHDRAWAL_NGN:
+        return jsonify({"error": f"Minimum withdrawal is ₦{MIN_WITHDRAWAL_NGN:,}."}), 400
+
+    ledger = compute_rider_ledger(user_id)
+    available_balance = min(profile.wallet_balance, ledger["ledgerBalance"])
+    if amount > available_balance:
+        return jsonify({"error": "Insufficient available wallet balance."}), 400
+
+    if amount > ledger["remainingDailyLimit"]:
+        return jsonify({
+            "error": (
+                f"Daily withdrawal limit is ₦{DAILY_WITHDRAWAL_LIMIT_NGN:,}. "
+                f"Remaining today: ₦{ledger['remainingDailyLimit']:,}."
+            )
+        }), 400
+
+    fee = calculate_paystack_transfer_fee(amount)
+    net_amount = amount - fee
+    if net_amount <= 0:
+        return jsonify({"error": "Withdrawal amount must exceed the transfer fee."}), 400
 
     bank_account_id = (data.get("bankAccountId") or "").strip()
     bank_account = RiderBankAccount.query.filter_by(
@@ -750,37 +927,24 @@ def create_rider_withdrawal():
         return jsonify({"error": "Selected bank account not found."}), 404
 
     reference = f"WD-{uuid.uuid4().hex[:10].upper()}"
-    try:
-        transfer_res = initiate_transfer(
-            amount_ngn=amount,
-            recipient_code=bank_account.paystack_recipient_code,
-            reference=reference,
-            reason=f"Shoply Rider Payout ({reference})",
-        )
-    except ValueError as exc:
-        db.session.rollback()
-        return jsonify({"error": str(exc)}), 400
-    except RuntimeError as exc:
-        db.session.rollback()
-        return jsonify({"error": str(exc)}), 502
-
     profile.wallet_balance -= amount
     payout = RiderPayout(
         id=f"pay-{uuid.uuid4().hex[:8]}",
         rider_id=user_id,
         bank_account_id=bank_account.id,
         amount=amount,
-        fee=0,
-        status=transfer_res.get("status", "processing"),
+        fee=fee,
+        net_amount=net_amount,
+        status="requested",
         idempotency_key=idempotency_key,
         reference=reference,
-        paystack_transfer_code=transfer_res.get("transferCode"),
     )
     tx = RiderTransaction(
         id=f"rtx-{uuid.uuid4().hex[:10]}",
         rider_id=user_id,
         type="withdrawal",
         amount=amount,
+        currency="NGN",
         balance_after=profile.wallet_balance,
         title=f"Withdrawal to {bank_account.bank_name}",
         reference=reference,
