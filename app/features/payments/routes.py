@@ -1,3 +1,4 @@
+from datetime import datetime, timezone
 import hashlib
 import hmac
 import os
@@ -176,9 +177,15 @@ def paystack_webhook():
                 order.payment_status = "paid"
                 db.session.commit()
     elif event_name == "transfer.success" and reference:
-        payout = RiderPayout.query.filter_by(reference=reference).first()
+        payout = (
+            db.session.query(RiderPayout)
+            .filter_by(reference=reference)
+            .with_for_update()
+            .first()
+        )
         if payout and payout.status == "processing":
             payout.status = "success"
+            payout.processed_at = datetime.now(timezone.utc)
             rtx = RiderTransaction.query.filter_by(
                 reference=reference, type="withdrawal"
             ).first()
@@ -186,9 +193,22 @@ def paystack_webhook():
                 rtx.status = "completed"
             db.session.commit()
     elif event_name in ("transfer.failed", "transfer.reversed") and reference:
-        payout = RiderPayout.query.filter_by(reference=reference).first()
+        payout = (
+            db.session.query(RiderPayout)
+            .filter_by(reference=reference)
+            .with_for_update()
+            .first()
+        )
         if payout and payout.status == "processing":
             payout.status = "reversed" if event_name == "transfer.reversed" else "failed"
+            payout.processed_at = datetime.now(timezone.utc)
+            reason = (
+                tx_data.get("reason")
+                or tx_data.get("gateway_response")
+                or tx_data.get("message")
+                or f"Paystack {event_name}"
+            )
+            payout.failure_reason = str(reason)[:500]
             rtx = RiderTransaction.query.filter_by(
                 reference=reference, type="withdrawal"
             ).first()
