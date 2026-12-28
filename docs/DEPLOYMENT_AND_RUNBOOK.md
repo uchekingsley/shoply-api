@@ -126,12 +126,12 @@ If the email already exists, the user's `role` is updated to `"admin"` and their
 
 ### PostgreSQL Idle Connections & `pool_pre_ping`
 - If PostgreSQL closes an idle connection (common on managed/serverless Postgres), SQLAlchemy can throw `SSL SYSCALL error: EOF detected` or `OperationalError` on the next request.
-- **`app/config.py` does not currently set `SQLALCHEMY_ENGINE_OPTIONS = {"pool_pre_ping": True}`.** If you encounter stale connection errors in production, adding `pool_pre_ping: True` (and optionally `pool_recycle`) to `Config` in `app/config.py` ensures SQLAlchemy tests pooled connections before using them.
+- `Config` in `app/config.py` sets `SQLALCHEMY_ENGINE_OPTIONS = {"pool_pre_ping": True}` (added in PR #1) so SQLAlchemy validates pooled connections before using them.
 
 ### Password Reset OTP & Rate Limiting Notes
-- **In-memory OTP store:** `_RESET_CODES` in `app/features/auth/routes.py` is stored in Python process memory. Codes expire after 15 minutes, are lost on server restart/redeploy, and are **not shared** across multiple Gunicorn workers.
+- **In-memory OTP store:** `_RESET_CODES` in `app/features/auth/routes.py` is stored in Python process memory with a 5-attempt cap per user. Codes expire after 15 minutes, are lost on server restart/redeploy, and are **not shared** across multiple Gunicorn workers.
 - **OTP delivery:** If `RESEND_API_KEY` or `TERMII_API_KEY` is unset, `POST /api/auth/forgot-password` still returns `200 OK` and silently skips dispatch (logging an info line).
-- **Known code note:** `reset_password()` in `app/features/auth/routes.py` currently calls `generate_password_hash(new_password)` directly instead of `user.set_password(new_password)` without importing `generate_password_hash` — ensure this is fixed before relying on `/api/auth/reset-password` in production.
+- **Password reset:** `reset_password()` uses `user.set_password(new_password)` (fixed in PR #1).
 - **In-memory rate limiter:** `Flask-Limiter` in `app/extensions.py` uses `storage_uri="memory://"`. Limits reset on restart and apply per worker process. On `429 Too Many Requests`, wait for the 1-minute window to expire before retrying (`forgot-password`, `reset-password`, `change-password`, and `withdrawals` are limited to `5/min`; `register`, `login`, `verify-reset-code`, `payments/initialize`, `rider/register`, and `deliveries/<id>/complete` to `10/min`; `payments/verify` and `rider/uploads/sign` to `20/min`).
 
 ### Uploads Not Working

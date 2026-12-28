@@ -155,16 +155,17 @@ Source: `app/features/rider/routes.py` (`@rider_required` requires JWT + `user.r
 
 | Method | Path | Auth | Rate Limit | Request / Response Fields |
 | :--- | :--- | :--- | :--- | :--- |
-| `POST` | `/api/rider/register` | Public | `10/min` | Body: `firstName`, `lastName` (or `fullName`), `email` and/or `phoneNumber`, `password` (min 6), optional `vehicleType` (`motorcycle`, `bicycle`, `car`, `van`), `plateNumber`. Returns `201`: `{ accessToken, user, riderProfile }`. Errors: `400`, `409`. |
+| `POST` | `/api/rider/register` | Public | `10/min` | Body: `firstName`, `lastName` (or `fullName`), `email` and/or `phoneNumber`, `password` (min 6), optional `vehicleType` (`motorcycle`, `bicycle`, `car`, `van`), `plateNumber`, `vehicleModel`, `city`, `emergencyContact`. Returns `201`: `{ accessToken, user, riderProfile }`. Errors: `400`, `409`. |
 | `GET` | `/api/rider/me` | Rider | — | Returns `200`: `{ user, riderProfile }`. |
+| `GET` | `/api/rider/stats` | Rider | — | DB-aggregated rider metrics. Returns `200`: `{ completedDeliveries, activeDeliveries, totalEarnings, walletBalance }`. |
 | `PATCH` | `/api/rider/availability` | Rider | — | Body: `{ isOnline: bool }`. Only `approved` riders can go online (`403` otherwise). Returns `200`: `{ riderProfile }`. |
 | `PATCH` | `/api/rider/location` | Rider | — | Body: `{ lat, lng }` (finite `-90..90`, `-180..180`). Returns `200`: `{ riderProfile }`. |
 | `POST` | `/api/rider/device-token` | Rider | — | Body: `{ expoPushToken }` (max 200 chars). Returns `200`: `{ message, expoPushToken }`. |
 | `POST` | `/api/rider/uploads/sign` | Rider | `20/min` | Body: `purpose` (`kyc` \| `pod`), `docType`, `contentType` (`image/jpeg`, `image/png`, `image/webp`). Returns `200`: `{ bucket, path, uploadUrl, token, contentType }`. Errors: `400`, `503`. |
 | `PATCH` | `/api/rider/kyc` | Rider | — | Body (at least one): `idDocumentPath`, `driversLicensePath`, `vehicleInsurancePath`, `selfiePath` (must be owned `<user_id>/...`). Resets status to `pending` and sets rider offline. Returns `200`: `{ riderProfile }`. |
-| `PATCH` | `/api/rider/vehicle` | Rider | — | Body: optional `vehicleType`, `plateNumber`. Returns `200`: `{ riderProfile }`. |
-| `GET` | `/api/rider/deliveries` | Rider | — | Up to 50 newest assignments (PIN omitted). Returns `200`: `{ deliveries }`. |
-| `GET` | `/api/rider/deliveries/<delivery_id>` | Rider | — | Single assignment (PIN omitted). Returns `200`: `{ delivery }`. Errors: `404`. |
+| `PATCH` | `/api/rider/vehicle` | Rider | — | Body: optional `vehicleType`, `plateNumber`, `vehicleModel`, `city`, `emergencyContact`. Returns `200`: `{ riderProfile }`. |
+| `GET` | `/api/rider/deliveries` | Rider | — | Up to 50 newest assignments (PIN omitted; includes `pickupName` & `pickupAddress`). Returns `200`: `{ deliveries }`. |
+| `GET` | `/api/rider/deliveries/<delivery_id>` | Rider | — | Single assignment (PIN omitted; includes `pickupName` & `pickupAddress`). Returns `200`: `{ delivery }`. Errors: `404`. |
 | `POST` | `/api/rider/deliveries/<delivery_id>/accept` | Rider | — | Only `assigned` and non-expired offers. Returns `200`: `{ delivery }`. Errors: `400`, `404`. |
 | `POST` | `/api/rider/deliveries/<delivery_id>/reject` | Rider | — | Only `assigned` offers. Returns `200`: `{ delivery }`. Errors: `400`, `404`. |
 | `PATCH` | `/api/rider/deliveries/<delivery_id>/status` | Rider | — | Body: `{ status: "picked_up" | "in_transit" }`. Syncs order status (`Shipped` / `In Transit`). Returns `200`: `{ delivery }`. Errors: `400`, `404`. |
@@ -172,8 +173,11 @@ Source: `app/features/rider/routes.py` (`@rider_required` requires JWT + `user.r
 | `POST` | `/api/rider/deliveries/<delivery_id>/issue` | Rider | — | Body: `{ note }`. Not allowed on `delivered`/`rejected`. Sets status `issue_reported`. Returns `200`: `{ delivery }`. Errors: `400`, `404`. |
 | `GET` | `/api/rider/wallet` | Rider | — | Returns `200`: `{ walletBalance, totalEarnings, transactions, payouts }`. |
 | `GET` | `/api/rider/banks/list` | Rider | — | Nigerian bank list from Paystack (or built-in fallback if key unset). Returns `200`: `{ banks }`. |
+| `GET` | `/api/rider/banks/resolve` | Rider | — | Query: `bankCode`, `accountNumber` (10 digits). Resolves account holder name before saving. Returns `200`: `{ accountName, bankCode, accountNumber }`. Errors: `400`. |
 | `GET` | `/api/rider/banks` | Rider | — | Rider's saved bank accounts. Returns `200`: `{ bankAccounts }`. |
 | `POST` | `/api/rider/banks` | Rider | — | Body: `bankCode`, `bankName`, `accountNumber` (10 digits), optional `accountName`. Resolves & creates Paystack recipient when configured. Returns `201`: `{ bankAccount }`. Errors: `400`, `502`. |
+| `PATCH` | `/api/rider/banks/<bank_id>/default` | Rider | — | Sets target bank account as the rider's default (unsets others). Returns `200`: `{ bankAccount }`. Errors: `404`. |
+| `DELETE` | `/api/rider/banks/<bank_id>` | Rider | — | Deletes rider-owned bank account (promotes next newest if deleting default). Returns `200`: `{ deleted: true, id }`. Errors: `404`. |
 | `POST` | `/api/rider/withdrawals` | Rider | `5/min` | Header: `Idempotency-Key` (or body `idempotencyKey`). Body: `amount` (int `>= 500`, `<= walletBalance`), `bankAccountId`. Returns `201` (or `200` on idempotent replay): `{ payout, walletBalance, transaction? }`. Errors: `400`, `404`, `502`. |
 | `GET` | `/api/rider/support-tickets` | Rider | — | Up to 50 newest tickets. Returns `200`: `{ tickets }`. |
 | `POST` | `/api/rider/support-tickets` | Rider | — | Body: `subject`, `message`, optional `deliveryId`. Returns `201`: `{ ticket }`. |
@@ -188,9 +192,9 @@ Source: `app/features/admin/routes.py` (`@admin_required` requires JWT + `user.r
 | :--- | :--- | :--- |
 | `GET` | `/api/admin/analytics` | Returns `200`: `{ totalRevenue, totalOrders, ordersByStatus, lowStockCount }` (low stock = variation stock `<= 5`). |
 | `GET` | `/api/admin/orders` | Expires stale orders, returns up to 100 newest: `{ orders }`. |
-| `PATCH` | `/api/admin/orders/<order_id>/status` | Body: `{ status }` (`Processing`, `Shipped`, `In Transit`, `Delivered`, `Cancelled`). Notifies customer & logs audit. Returns `200`: `{ order }`. |
+| `PATCH` | `/api/admin/orders/<order_id>/status` | Body: `{ status }` (`Processing`, `Shipped`, `In Transit`, `Delivered`, `Return Requested`, `Cancelled`). Notifies customer & logs audit. Returns `200`: `{ order }`. |
 | `POST` | `/api/admin/orders/expire-stale` | Triggers 30-min stale unpaid order expiration. Returns `200`: `{ expiredCount }`. |
-| `POST` | `/api/admin/orders/<order_id>/assign-rider` | Body: `riderId`, optional `riderFee` (default `1500`). Requires approved rider & no active assignment (`409`). Generates 4-digit PIN, notifies customer & pushes rider. Returns `201`: `{ delivery (with deliveryPin), riderOnline }`. |
+| `POST` | `/api/admin/orders/<order_id>/assign-rider` | Body: `riderId`, optional `riderFee` (default `1500`). Requires approved rider & no active assignment (`409`). Generates 4-digit PIN, creates DB notifications for customer & rider, and pushes rider. Returns `201`: `{ delivery (with deliveryPin), riderOnline }`. |
 | `POST` | `/api/admin/products` | Required: `name`, `categoryId`, `price`. Optional: `id`, `slug`, `originalPrice`, `description`, `images`, `brand`, `specifications`. Returns `201`: `{ product }`. |
 | `PATCH` | `/api/admin/products/<product_id>` | Optional: `name`, `price`, `originalPrice`, `description`, `images`, `brand`. Returns `200`: `{ product }`. |
 | `DELETE` | `/api/admin/products/<product_id>` | Logs audit & deletes product. Returns `200`: `{ deleted: true, id }`. |
@@ -208,10 +212,10 @@ Source: `app/features/admin/routes.py` (`@admin_required` requires JWT + `user.r
 | `POST` | `/api/admin/staff` | Required: `firstName`+`lastName` (or `fullName`), `email`, `password` (min 6). Returns `201`: `{ admin }`. Errors: `400`, `409`. |
 | `GET` | `/api/admin/audit-logs` | Up to 100 newest audit logs. Returns `200`: `{ auditLogs }`. |
 | `GET` | `/api/admin/riders` | Lists all `RiderProfile` records. Returns `200`: `{ riders }`. |
-| `PATCH` | `/api/admin/riders/<user_id>/verification` | Body: `status` (`approved`, `rejected`, `suspended`, `pending`), `rejectionReason` (required for `rejected`/`suspended`). Sends Expo push. Returns `200`: `{ riderProfile }`. |
+| `PATCH` | `/api/admin/riders/<user_id>/verification` | Body: `status` (`approved`, `rejected`, `suspended`, `pending`), `rejectionReason` (required for `rejected`/`suspended`). Creates DB notification & sends Expo push. Returns `200`: `{ riderProfile }`. |
 | `GET` | `/api/admin/riders/<user_id>/documents` | Signed Supabase read URLs (1 hr) for private `rider-kyc` docs. Returns `200`: `{ documents }`. |
 | `GET` | `/api/admin/deliveries` | Optional query: `status`. Up to 100 newest with `deliveryPin`, `riderName`, `riderPhone`. Returns `200`: `{ deliveries }`. |
 | `GET` | `/api/admin/deliveries/<delivery_id>/pod` | Signed Supabase read URL (1 hr) for `delivery-pod` photo. Returns `200`: `{ podPhotoUrl }`. |
-| `POST` | `/api/admin/deliveries/<delivery_id>/reassign` | Body: `riderId`, optional `riderFee`. Marks previous assignment `rejected`, creates new assignment with new 4-digit PIN, notifies customer & pushes new rider. Returns `201`: `{ delivery }`. |
+| `POST` | `/api/admin/deliveries/<delivery_id>/reassign` | Body: `riderId`, optional `riderFee`. Marks previous assignment `rejected`, creates new assignment with new 4-digit PIN, creates DB notifications for customer & new rider, and pushes new rider. Returns `201`: `{ delivery }`. |
 | `GET` | `/api/admin/rider-payouts` | Up to 100 newest payouts with `riderName`, `riderEmail`. Returns `200`: `{ payouts }`. |
 | `POST` | `/api/admin/uploads/presign` | Body: optional `filename`, `contentType` (`image/jpeg`, `image/png`, `image/webp`). Requires `S3_BUCKET_NAME` and `boto3`. Returns `200`: `{ uploadUrl, publicUrl, key }`. Errors: `400`, `500`. |
