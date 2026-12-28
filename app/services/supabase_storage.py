@@ -14,6 +14,7 @@ ALLOWED_IMAGE_CONTENT_TYPES = {
 BUCKET_BY_PURPOSE = {
     "kyc": "rider-kyc",
     "pod": "delivery-pod",
+    "return": "delivery-pod",
 }
 
 
@@ -38,7 +39,7 @@ def create_signed_upload_url(
     normalized_purpose = (purpose or "").strip().lower()
     bucket = BUCKET_BY_PURPOSE.get(normalized_purpose)
     if not bucket:
-        raise ValueError("Invalid purpose. Allowed values: kyc, pod.")
+        raise ValueError("Invalid purpose. Allowed values: kyc, pod, return.")
 
     normalized_type = (content_type or "").strip().lower()
     ext = ALLOWED_IMAGE_CONTENT_TYPES.get(normalized_type)

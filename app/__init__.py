@@ -125,6 +125,10 @@ def create_app(config_name: str | None = None) -> Flask:
                 "ALTER TABLE rider_transactions ADD COLUMN IF NOT EXISTS currency VARCHAR(3) NOT NULL DEFAULT 'NGN'",
                 "CREATE UNIQUE INDEX IF NOT EXISTS uq_rider_transactions_reference ON rider_transactions (reference)",
                 "CREATE UNIQUE INDEX IF NOT EXISTS uq_rider_earning_per_delivery ON rider_transactions (delivery_id) WHERE type = 'earning' AND delivery_id IS NOT NULL",
+                "ALTER TABLE orders ADD COLUMN IF NOT EXISTS return_reason VARCHAR(64)",
+                "ALTER TABLE orders ADD COLUMN IF NOT EXISTS return_note TEXT",
+                "ALTER TABLE orders ADD COLUMN IF NOT EXISTS return_photos JSON",
+                "ALTER TABLE orders ADD COLUMN IF NOT EXISTS return_requested_at TIMESTAMP",
             ):
                 db.session.execute(text(stmt))
             db.session.commit()
