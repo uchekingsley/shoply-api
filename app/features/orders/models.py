@@ -49,6 +49,10 @@ class Order(db.Model):
     delivery_fee = db.Column(db.Integer, default=0, nullable=False)
     total = db.Column(db.Integer, nullable=False)
     promo_code = db.Column(db.String(32), nullable=True)
+    return_reason = db.Column(db.String(64), nullable=True)
+    return_note = db.Column(db.Text, nullable=True)
+    return_photos = db.Column(db.JSON, nullable=True)
+    return_requested_at = db.Column(db.DateTime, nullable=True)
     created_at = db.Column(
         db.DateTime, default=lambda: datetime.now(timezone.utc), nullable=False
     )
@@ -104,6 +108,12 @@ class Order(db.Model):
             "deliveryFee": self.delivery_fee,
             "total": self.total,
             "promoCode": self.promo_code,
+            "returnReason": self.return_reason,
+            "returnNote": self.return_note,
+            "returnPhotos": list(self.return_photos or []),
+            "returnRequestedAt": (
+                self.return_requested_at.isoformat() if self.return_requested_at else None
+            ),
         }
 
 

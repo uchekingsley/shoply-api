@@ -120,6 +120,22 @@ def admin_expire_stale_orders():
     return jsonify({"expiredCount": count}), 200
 
 
+@admin_bp.get("/orders/<order_id>/return-photos")
+@admin_required
+def admin_get_order_return_photos(order_id: str):
+    """Return signed read URLs for customer return evidence photos."""
+    order = db.session.get(Order, order_id)
+    if not order:
+        return jsonify({"error": "Order not found."}), 404
+    photos = list(order.return_photos or [])
+    urls = []
+    for path in photos:
+        signed = create_signed_read_url("delivery-pod", path)
+        if signed:
+            urls.append(signed)
+    return jsonify({"orderId": order.id, "photoUrls": urls}), 200
+
+
 @admin_bp.post("/products")
 @admin_required
 def admin_create_product():

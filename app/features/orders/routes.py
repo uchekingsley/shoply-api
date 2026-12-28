@@ -16,6 +16,8 @@ from app.models import (
     RiderProfile,
     User,
 )
+from app.features.notifications.routes import create_user_notification
+from app.services.supabase_storage import create_signed_upload_url
 
 orders_bp = Blueprint("orders", __name__)
 
@@ -325,10 +327,38 @@ def cancel_order(order_id: str):
     return jsonify({"order": order.to_dict()}), 200
 
 
+@orders_bp.post("/<order_id>/return/upload-url")
+@jwt_required()
+def get_return_photo_upload_url(order_id: str):
+    """Issue a short-lived signed upload URL for customer return evidence photos."""
+    user_id = get_jwt_identity()
+    order = Order.query.filter_by(id=order_id, user_id=user_id).first()
+    if not order:
+        return jsonify({"error": "Order not found."}), 404
+    if order.status != "Delivered":
+        return jsonify({"error": "Only Delivered orders are eligible for return photos."}), 400
+
+    data = request.get_json(silent=True) or {}
+    content_type = (data.get("contentType") or "image/jpeg").strip().lower()
+    try:
+        signed = create_signed_upload_url(
+            purpose="return",
+            owner_id=f"returns/{user_id}",
+            doc_type=order.id,
+            content_type=content_type,
+        )
+    except ValueError as exc:
+        return jsonify({"error": str(exc)}), 400
+    except RuntimeError as exc:
+        return jsonify({"error": str(exc)}), 503
+
+    return jsonify(signed), 200
+
+
 @orders_bp.post("/<order_id>/return")
 @jwt_required()
 def request_order_return(order_id: str):
-    """Allow a customer to request a return/refund on a Delivered order."""
+    """Allow a customer to request a return/refund on a Delivered order with reason, note, and photo evidence."""
     user_id = get_jwt_identity()
     order = Order.query.filter_by(id=order_id, user_id=user_id).first()
     if not order:
@@ -337,6 +367,33 @@ def request_order_return(order_id: str):
     if order.status != "Delivered":
         return jsonify({"error": "Only Delivered orders are eligible for a return request."}), 400
 
+    data = request.get_json(silent=True) or {}
+    reason = (data.get("reason") or "Other").strip()[:64]
+    note = (data.get("note") or "").strip()[:1000] or None
+    raw_photos = data.get("photoPaths") or []
+    if not isinstance(raw_photos, list):
+        return jsonify({"error": "photoPaths must be a list of uploaded photo paths."}), 400
+    if len(raw_photos) > 3:
+        return jsonify({"error": "You can attach up to 3 photos."}), 400
+
+    expected_prefix = f"returns/{user_id}/"
+    cleaned_photos = []
+    for p in raw_photos:
+        path = str(p or "").strip().lstrip("/")
+        if not path or not path.startswith(expected_prefix) or ".." in path:
+            return jsonify({"error": "Invalid return photo path."}), 400
+        cleaned_photos.append(path)
+
     order.status = "Return Requested"
+    order.return_reason = reason
+    order.return_note = note
+    order.return_photos = cleaned_photos
+    order.return_requested_at = datetime.now(timezone.utc)
+    create_user_notification(
+        user_id=user_id,
+        title=f"Return Requested for {order.id}",
+        message=f"We received your return request ({reason}). Our team will review it shortly.",
+        category="order",
+    )
     db.session.commit()
     return jsonify({"order": order.to_dict()}), 200
