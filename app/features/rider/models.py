@@ -91,9 +91,10 @@ class DeliveryAssignment(db.Model):
     )
     status = db.Column(
         db.String(32), default="assigned", nullable=False
-    )  # assigned | accepted | rejected | picked_up | in_transit | delivered | issue_reported
+    )  # assigned | accepted | rejected | picked_up | in_transit | delivered | issue_reported | returning_to_hub | returned_to_hub
     delivery_pin = db.Column(db.String(8), nullable=False)
     pin_attempts = db.Column(db.Integer, default=0, nullable=False)
+    return_pin = db.Column(db.String(8), nullable=True)
     rider_fee = db.Column(db.Integer, default=1500, nullable=False)  # NGN
     issue_note = db.Column(db.Text, nullable=True)
     pod_photo_path = db.Column(db.String(255), nullable=True)
@@ -105,6 +106,8 @@ class DeliveryAssignment(db.Model):
     picked_up_at = db.Column(db.DateTime, nullable=True)
     in_transit_at = db.Column(db.DateTime, nullable=True)
     delivered_at = db.Column(db.DateTime, nullable=True)
+    return_requested_at = db.Column(db.DateTime, nullable=True)
+    returned_to_hub_at = db.Column(db.DateTime, nullable=True)
 
     order = db.relationship("Order", backref=db.backref("deliveries", lazy=True))
 
@@ -124,12 +127,19 @@ class DeliveryAssignment(db.Model):
             "pickedUpAt": self.picked_up_at.isoformat() if self.picked_up_at else None,
             "inTransitAt": self.in_transit_at.isoformat() if self.in_transit_at else None,
             "deliveredAt": self.delivered_at.isoformat() if self.delivered_at else None,
+            "returnRequestedAt": (
+                self.return_requested_at.isoformat() if self.return_requested_at else None
+            ),
+            "returnedToHubAt": (
+                self.returned_to_hub_at.isoformat() if self.returned_to_hub_at else None
+            ),
             "pickupName": "Shoply Express • Ikeja Dispatch Hub",
             "pickupAddress": "Ikeja Dispatch Hub, Lagos",
             "order": self.order.to_dict() if self.order else None,
         }
         if include_pin:
             data["deliveryPin"] = self.delivery_pin
+            data["returnPin"] = self.return_pin
         return data
 
 

@@ -570,7 +570,11 @@ def admin_list_deliveries():
     status_filter = (request.args.get("status") or "").strip().lower()
     query = DeliveryAssignment.query
     if status_filter:
-        query = query.filter_by(status=status_filter)
+        statuses = [s.strip() for s in status_filter.split(",") if s.strip()]
+        if len(statuses) == 1:
+            query = query.filter_by(status=statuses[0])
+        elif statuses:
+            query = query.filter(DeliveryAssignment.status.in_(statuses))
 
     rows = query.order_by(DeliveryAssignment.assigned_at.desc()).limit(100).all()
     results = []
@@ -581,6 +585,108 @@ def admin_list_deliveries():
         item["riderPhone"] = rider_user.phone_number if rider_user else None
         results.append(item)
     return jsonify({"deliveries": results}), 200
+
+
+@admin_bp.post("/deliveries/<delivery_id>/request-return")
+@admin_required
+def admin_request_return_to_hub(delivery_id: str):
+    """Instruct the rider to return an undelivered paid package to Ikeja Dispatch Hub with a 4-digit return PIN."""
+    delivery = db.session.get(DeliveryAssignment, delivery_id)
+    if not delivery:
+        return jsonify({"error": "Delivery assignment not found."}), 404
+    if delivery.status in ("delivered", "rejected", "returned_to_hub"):
+        return jsonify({
+            "error": f"Cannot request return for a '{delivery.status}' delivery."
+        }), 400
+
+    now = datetime.now(timezone.utc)
+    if delivery.status != "returning_to_hub" or not delivery.return_pin:
+        delivery.return_pin = f"{1000 + secrets.randbelow(9000)}"
+    delivery.status = "returning_to_hub"
+    delivery.return_requested_at = delivery.return_requested_at or now
+
+    create_user_notification(
+        user_id=delivery.rider_id,
+        title="Return Package to Hub",
+        message=(
+            f"Please return Order {delivery.order_id} to Shoply Express • Ikeja Dispatch Hub. "
+            "Hub staff will give you a 4-digit Return PIN on handover."
+        ),
+        category="order",
+    )
+    order = db.session.get(Order, delivery.order_id)
+    if order:
+        create_user_notification(
+            user_id=order.user_id,
+            title=f"Order {order.id} Returning to Hub",
+            message=(
+                f"Your order {order.id} is being returned safely to the Shoply Dispatch Hub "
+                "for verification and redelivery."
+            ),
+            category="order",
+        )
+    _log_admin_action(
+        "order.return_to_hub_requested",
+        "order",
+        delivery.order_id,
+        {"deliveryId": delivery.id, "riderId": delivery.rider_id},
+    )
+    db.session.commit()
+
+    profile = RiderProfile.query.filter_by(user_id=delivery.rider_id).first()
+    if profile and profile.expo_push_token:
+        send_expo_push(
+            profile.expo_push_token,
+            title="Return Package to Hub",
+            body=f"Please return Order {delivery.order_id} to Ikeja Dispatch Hub.",
+            data={
+                "type": "return_to_hub",
+                "deliveryId": delivery.id,
+                "orderId": delivery.order_id,
+            },
+        )
+    return jsonify({"delivery": delivery.to_dict(include_pin=True)}), 200
+
+
+@admin_bp.post("/deliveries/<delivery_id>/confirm-hub-return")
+@admin_required
+def admin_confirm_hub_return(delivery_id: str):
+    """Confirm physical receipt of a returned package back at the Shoply Dispatch Hub."""
+    delivery = db.session.get(DeliveryAssignment, delivery_id)
+    if not delivery:
+        return jsonify({"error": "Delivery assignment not found."}), 404
+    if delivery.status not in ("issue_reported", "returning_to_hub"):
+        return jsonify({
+            "error": f"Cannot confirm hub return for a '{delivery.status}' delivery."
+        }), 400
+
+    delivery.status = "returned_to_hub"
+    delivery.returned_to_hub_at = datetime.now(timezone.utc)
+    order = db.session.get(Order, delivery.order_id)
+    if order:
+        create_user_notification(
+            user_id=order.user_id,
+            title=f"Order {order.id} Safe at Dispatch Hub",
+            message=(
+                f"Your order {order.id} has been safely received back at the Shoply Dispatch Hub. "
+                "Our team will contact you to schedule redelivery."
+            ),
+            category="order",
+        )
+    create_user_notification(
+        user_id=delivery.rider_id,
+        title="Hub Return Confirmed",
+        message=f"Return of Order {delivery.order_id} to Ikeja Dispatch Hub has been confirmed.",
+        category="order",
+    )
+    _log_admin_action(
+        "order.returned_to_hub",
+        "order",
+        delivery.order_id,
+        {"deliveryId": delivery.id, "riderId": delivery.rider_id},
+    )
+    db.session.commit()
+    return jsonify({"delivery": delivery.to_dict(include_pin=True)}), 200
 
 
 @admin_bp.post("/deliveries/<delivery_id>/reassign")

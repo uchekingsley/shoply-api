@@ -1,0 +1,22 @@
+name: Reconcile Pending Payments & Payouts
+
+on:
+  schedule:
+    - cron: '*/15 * * * *'
+  workflow_dispatch:
+
+jobs:
+  reconcile:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Call reconcile-pending endpoint
+        env:
+          RECONCILE_CRON_SECRET: ${{ secrets.RECONCILE_CRON_SECRET }}
+        run: |
+          if [ -z "$RECONCILE_CRON_SECRET" ]; then
+            echo "RECONCILE_CRON_SECRET secret is not set; skipping."
+            exit 0
+          fi
+          curl -fsS -X POST \
+            -H "X-Cron-Secret: $RECONCILE_CRON_SECRET" \
+            https://shoply-api-7wre.onrender.com/api/admin/payments/reconcile-pending

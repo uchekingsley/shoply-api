@@ -634,6 +634,47 @@ def _verify_bank_change_otp(rider_id: str, action: str, otp_code: str) -> tuple[
     return True, None
 
 
+@rider_bp.post("/deliveries/<delivery_id>/confirm-hub-return")
+@rider_required
+def rider_confirm_hub_return(delivery_id: str):
+    """Confirm package handover back at Ikeja Dispatch Hub using the 4-digit Hub Return PIN."""
+    user_id = get_jwt_identity()
+    delivery = DeliveryAssignment.query.filter_by(id=delivery_id, rider_id=user_id).first()
+    if not delivery:
+        return jsonify({"error": "Delivery assignment not found."}), 404
+    if delivery.status == "returned_to_hub":
+        return jsonify({"delivery": delivery.to_dict(include_pin=False)}), 200
+    if delivery.status != "returning_to_hub":
+        return jsonify({
+            "error": f"Cannot confirm hub return from '{delivery.status}' state."
+        }), 400
+
+    data = request.get_json(silent=True) or {}
+    return_pin = (data.get("returnPin") or "").strip()
+    if not return_pin or not delivery.return_pin or not secrets.compare_digest(
+        return_pin, delivery.return_pin
+    ):
+        return jsonify({
+            "error": "Invalid Hub Return PIN. Ask dispatch staff at the hub for the 4-digit PIN."
+        }), 400
+
+    delivery.status = "returned_to_hub"
+    delivery.returned_to_hub_at = datetime.now(timezone.utc)
+    order = db.session.get(Order, delivery.order_id)
+    if order:
+        create_user_notification(
+            user_id=order.user_id,
+            title=f"Order {order.id} Safe at Dispatch Hub",
+            message=(
+                f"Your order {order.id} has been safely received back at the Shoply Dispatch Hub. "
+                "Our team will contact you to schedule redelivery."
+            ),
+            category="order",
+        )
+    db.session.commit()
+    return jsonify({"delivery": delivery.to_dict(include_pin=False)}), 200
+
+
 @rider_bp.get("/wallet")
 @rider_required
 def get_rider_wallet():
