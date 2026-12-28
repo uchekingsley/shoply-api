@@ -1,10 +1,13 @@
 from datetime import datetime, timedelta, timezone
 from functools import wraps
+import logging
 import os
 import secrets
 import uuid
 from flask import Blueprint, jsonify, request
 from flask_jwt_extended import get_jwt_identity, jwt_required
+
+logger = logging.getLogger(__name__)
 
 from app.extensions import db
 from app.features.auth.routes import EMAIL_REGEX
@@ -28,6 +31,7 @@ from app.features.orders.routes import expire_stale_pending_orders
 from app.features.rider.routes import compute_rider_ledger
 from app.services.notifications_sender import send_expo_push
 from app.services.paystack_transfers import (
+    PaystackRejected,
     initiate_transfer,
     verify_transaction,
     verify_transfer,
@@ -795,17 +799,73 @@ def admin_list_rider_payouts():
     return jsonify({"payouts": results}), 200
 
 
+def _refund_payout_once(payout: RiderPayout, title_prefix: str) -> None:
+    """Credit a payout back to the rider wallet exactly once via a compensating refund tx."""
+    rev_ref = f"REV-{payout.reference}"
+    if RiderTransaction.query.filter_by(reference=rev_ref).first():
+        return
+    locked_profile = (
+        db.session.query(RiderProfile)
+        .filter_by(user_id=payout.rider_id)
+        .populate_existing()
+        .with_for_update()
+        .first()
+    )
+    if not locked_profile:
+        raise RuntimeError(
+            f"RiderProfile missing for rider {payout.rider_id}; refusing to finalize without refund."
+        )
+    locked_profile.wallet_balance += payout.amount
+    db.session.add(
+        RiderTransaction(
+            id=f"rtx-{uuid.uuid4().hex[:10]}",
+            rider_id=payout.rider_id,
+            type="refund",
+            amount=payout.amount,
+            currency="NGN",
+            balance_after=locked_profile.wallet_balance,
+            title=f"{title_prefix} {payout.reference}",
+            reference=rev_ref,
+            status="completed",
+        )
+    )
+
+
 def _apply_transfer_outcome(payout: RiderPayout, tx_data: dict) -> str:
     """Apply a verified Paystack transfer outcome idempotently to a locked payout row."""
     now = datetime.now(timezone.utc)
     provider_status = str(tx_data.get("status") or "").lower()
-    payout.provider_status = provider_status[:40] if provider_status else None
+    if provider_status:
+        payout.provider_status = provider_status[:40]
     payout.verified_at = now
 
-    if payout.status != "processing":
+    # Conflicting outcome: provider says success for a payout we already refunded/rejected
+    if provider_status == "success" and payout.status in ("failed", "reversed", "rejected"):
+        db.session.add(
+            AuditLog(
+                id=f"aud-{uuid.uuid4().hex[:10]}",
+                admin_id="system:paystack_verify",
+                action="rider.payout_conflict_double_pay_risk",
+                target_type="rider_payout",
+                target_id=payout.id,
+                details={
+                    "reference": payout.reference,
+                    "localStatus": payout.status,
+                    "providerStatus": provider_status,
+                    "amount": payout.amount,
+                },
+            )
+        )
+        logger.critical(
+            "CONFLICT: Paystack reports success for already %s payout %s (ref=%s).",
+            payout.status,
+            payout.id,
+            payout.reference,
+        )
         return payout.status
 
-    if provider_status == "success":
+    # Allow processing -> success | failed | reversed, AND success -> reversed
+    if payout.status == "processing" and provider_status == "success":
         payout.status = "success"
         payout.processed_at = now
         rtx = RiderTransaction.query.filter_by(
@@ -813,7 +873,10 @@ def _apply_transfer_outcome(payout: RiderPayout, tx_data: dict) -> str:
         ).first()
         if rtx:
             rtx.status = "completed"
-    elif provider_status in ("failed", "reversed"):
+    elif (
+        (payout.status == "processing" and provider_status in ("failed", "reversed"))
+        or (payout.status == "success" and provider_status == "reversed")
+    ):
         payout.status = provider_status
         payout.processed_at = now
         reason = (
@@ -828,27 +891,7 @@ def _apply_transfer_outcome(payout: RiderPayout, tx_data: dict) -> str:
         ).first()
         if rtx:
             rtx.status = "failed"
-        profile = (
-            db.session.query(RiderProfile)
-            .filter_by(user_id=payout.rider_id)
-            .with_for_update()
-            .first()
-        )
-        if profile:
-            profile.wallet_balance += payout.amount
-            db.session.add(
-                RiderTransaction(
-                    id=f"rtx-{uuid.uuid4().hex[:10]}",
-                    rider_id=payout.rider_id,
-                    type="refund",
-                    amount=payout.amount,
-                    currency="NGN",
-                    balance_after=profile.wallet_balance,
-                    title=f"Refunded {provider_status} withdrawal {payout.reference}",
-                    reference=f"REV-{payout.reference}",
-                    status="completed",
-                )
-            )
+        _refund_payout_once(payout, f"Refunded {provider_status} withdrawal")
     return payout.status
 
 
@@ -858,10 +901,11 @@ def admin_approve_rider_payout(payout_id: str):
     """Re-verify rider eligibility, bank ownership, and ledger balance, then initiate Paystack transfer outside the DB lock."""
     admin_id = get_jwt_identity()
 
-    # Phase 1: atomic lock & re-verification, then release DB lock before external HTTP call
+    # Phase 1: atomic lock & re-verification, then copy fields to locals before commit
     payout = (
         db.session.query(RiderPayout)
         .filter_by(id=payout_id)
+        .populate_existing()
         .with_for_update()
         .first()
     )
@@ -875,6 +919,7 @@ def admin_approve_rider_payout(payout_id: str):
     profile = (
         db.session.query(RiderProfile)
         .filter_by(user_id=payout.rider_id)
+        .populate_existing()
         .with_for_update()
         .first()
     )
@@ -886,8 +931,14 @@ def admin_approve_rider_payout(payout_id: str):
         return jsonify({"error": "Verified payout bank account not found for this rider."}), 400
 
     ledger = compute_rider_ledger(payout.rider_id)
-    if ledger["ledgerBalance"] < 0 or profile.wallet_balance < 0:
-        return jsonify({"error": "Ledger integrity check failed. Reconcile rider wallet before approving."}), 409
+    if (
+        ledger["ledgerBalance"] < 0
+        or profile.wallet_balance < 0
+        or profile.wallet_balance != ledger["ledgerBalance"]
+    ):
+        return jsonify({
+            "error": "Ledger integrity check failed. Reconcile rider wallet before approving."
+        }), 409
 
     net_amount = payout.net_amount if payout.net_amount else payout.amount - payout.fee
     if net_amount <= 0:
@@ -903,64 +954,85 @@ def admin_approve_rider_payout(payout_id: str):
         payout.id,
         {"riderId": payout.rider_id, "amount": payout.amount, "fee": payout.fee, "netAmount": net_amount},
     )
+
+    # Copy all needed fields into plain Python locals so commit never reopens a DB tx during HTTP
+    payout_reference = payout.reference
+    recipient_code = bank.paystack_recipient_code
+    processing_snapshot = payout.to_dict()
     db.session.commit()
 
     # Phase 2: external Paystack transfer call OUTSIDE any DB lock
     try:
         transfer_res = initiate_transfer(
             amount_ngn=net_amount,
-            recipient_code=bank.paystack_recipient_code,
-            reference=payout.reference,
-            reason=f"Shoply Rider Payout ({payout.reference})",
+            recipient_code=recipient_code,
+            reference=payout_reference,
+            reason=f"Shoply Rider Payout ({payout_reference})",
         )
-    except ValueError as exc:
-        # Definitive 4xx rejection from Paystack (transfer was never sent) -> refund safely
-        payout = db.session.query(RiderPayout).filter_by(id=payout_id).with_for_update().first()
-        if payout and payout.status == "processing":
-            payout.status = "failed"
-            payout.failure_reason = str(exc)[:500]
-            payout.processed_at = datetime.now(timezone.utc)
-            rtx = RiderTransaction.query.filter_by(reference=payout.reference, type="withdrawal").first()
-            if rtx:
-                rtx.status = "failed"
-            locked_profile = (
-                db.session.query(RiderProfile)
-                .filter_by(user_id=payout.rider_id)
-                .with_for_update()
-                .first()
-            )
-            if locked_profile:
-                locked_profile.wallet_balance += payout.amount
-                db.session.add(
-                    RiderTransaction(
-                        id=f"rtx-{uuid.uuid4().hex[:10]}",
-                        rider_id=payout.rider_id,
-                        type="refund",
-                        amount=payout.amount,
-                        currency="NGN",
-                        balance_after=locked_profile.wallet_balance,
-                        title=f"Failed payout refund {payout.reference}",
-                        reference=f"REV-{payout.reference}",
-                        status="completed",
-                    )
-                )
-            db.session.commit()
-        return jsonify({"error": str(exc), "payout": payout.to_dict() if payout else None}), 400
-    except RuntimeError as exc:
-        # Ambiguous network/timeout response -> DO NOT auto-refund! Keep processing for verification.
+    except PaystackRejected as exc:
+        # Double-check Paystack before refunding: if transfer exists, apply outcome instead of refunding!
+        existing_tx = verify_transfer(payout_reference)
+        locked = (
+            db.session.query(RiderPayout)
+            .filter_by(id=payout_id)
+            .populate_existing()
+            .with_for_update()
+            .first()
+        )
+        if existing_tx and locked:
+            try:
+                _apply_transfer_outcome(locked, existing_tx)
+                db.session.commit()
+            except RuntimeError as refund_exc:
+                db.session.rollback()
+                return jsonify({"error": str(refund_exc)}), 500
+            return jsonify({
+                "error": str(exc),
+                "message": "Transfer found on Paystack; applied verified outcome instead of auto-refunding.",
+                "payout": locked.to_dict(),
+            }), 202
+        if locked and locked.status == "processing":
+            try:
+                locked.status = "failed"
+                locked.failure_reason = str(exc)[:500]
+                locked.processed_at = datetime.now(timezone.utc)
+                rtx = RiderTransaction.query.filter_by(
+                    reference=locked.reference, type="withdrawal"
+                ).first()
+                if rtx:
+                    rtx.status = "failed"
+                _refund_payout_once(locked, "Failed payout refund")
+                db.session.commit()
+            except RuntimeError as refund_exc:
+                db.session.rollback()
+                return jsonify({"error": str(refund_exc)}), 500
+        return jsonify({
+            "error": str(exc),
+            "payout": locked.to_dict() if locked else processing_snapshot,
+        }), 400
+    except Exception as exc:
+        logger.exception("Ambiguous Paystack transfer error for payout %s (ref=%s)", payout_id, payout_reference)
+        # Timeout, 5xx, malformed JSON, duplicate reference, or unexpected error -> NEVER auto-refund!
         return jsonify({
             "error": str(exc),
             "status": "processing",
             "message": "Transfer outcome is pending verification. Use Verify with Paystack before refunding.",
-            "payout": payout.to_dict(),
+            "payout": processing_snapshot,
         }), 202
 
-    payout = db.session.query(RiderPayout).filter_by(id=payout_id).with_for_update().first()
-    if payout:
-        payout.paystack_transfer_code = transfer_res.get("transferCode")
-        payout.provider_status = transfer_res.get("status", "processing")
+    locked = (
+        db.session.query(RiderPayout)
+        .filter_by(id=payout_id)
+        .populate_existing()
+        .with_for_update()
+        .first()
+    )
+    if locked:
+        locked.paystack_transfer_code = transfer_res.get("transferCode")
+        locked.provider_status = transfer_res.get("status", "processing")
         db.session.commit()
-    return jsonify({"payout": payout.to_dict() if payout else None}), 200
+        return jsonify({"payout": locked.to_dict()}), 200
+    return jsonify({"payout": processing_snapshot}), 200
 
 
 @admin_bp.post("/rider-payouts/<payout_id>/reject")
@@ -973,7 +1045,13 @@ def admin_reject_rider_payout(payout_id: str):
     if not reason:
         return jsonify({"error": "Rejection reason is required."}), 400
 
-    payout = db.session.query(RiderPayout).filter_by(id=payout_id).with_for_update().first()
+    payout = (
+        db.session.query(RiderPayout)
+        .filter_by(id=payout_id)
+        .populate_existing()
+        .with_for_update()
+        .first()
+    )
     if not payout:
         return jsonify({"error": "Payout request not found."}), 404
     if payout.status != "requested":
@@ -981,60 +1059,69 @@ def admin_reject_rider_payout(payout_id: str):
             "error": f"Only 'requested' payouts can be rejected (current: '{payout.status}')."
         }), 400
 
-    now = datetime.now(timezone.utc)
-    payout.status = "rejected"
-    payout.rejection_reason = reason[:500]
-    payout.approved_by = admin_id
-    payout.processed_at = now
+    try:
+        now = datetime.now(timezone.utc)
+        payout.status = "rejected"
+        payout.rejection_reason = reason[:500]
+        payout.approved_by = admin_id
+        payout.processed_at = now
 
-    rtx = RiderTransaction.query.filter_by(reference=payout.reference, type="withdrawal").first()
-    if rtx:
-        rtx.status = "failed"
+        rtx = RiderTransaction.query.filter_by(
+            reference=payout.reference, type="withdrawal"
+        ).first()
+        if rtx:
+            rtx.status = "failed"
 
-    profile = db.session.query(RiderProfile).filter_by(user_id=payout.rider_id).with_for_update().first()
-    if profile:
-        profile.wallet_balance += payout.amount
-        db.session.add(
-            RiderTransaction(
-                id=f"rtx-{uuid.uuid4().hex[:10]}",
-                rider_id=payout.rider_id,
-                type="refund",
-                amount=payout.amount,
-                currency="NGN",
-                balance_after=profile.wallet_balance,
-                title=f"Rejected withdrawal {payout.reference}",
-                reference=f"REV-{payout.reference}",
-                status="completed",
-            )
+        _refund_payout_once(payout, "Rejected withdrawal")
+        _log_admin_action(
+            "rider.payout_rejected",
+            "rider_payout",
+            payout.id,
+            {"riderId": payout.rider_id, "amount": payout.amount, "reason": reason[:200]},
         )
-    _log_admin_action(
-        "rider.payout_rejected",
-        "rider_payout",
-        payout.id,
-        {"riderId": payout.rider_id, "amount": payout.amount, "reason": reason[:200]},
-    )
-    db.session.commit()
+        db.session.commit()
+    except RuntimeError as exc:
+        db.session.rollback()
+        return jsonify({"error": str(exc)}), 500
     return jsonify({"payout": payout.to_dict()}), 200
 
 
 @admin_bp.post("/rider-payouts/<payout_id>/verify")
 @admin_required
 def admin_verify_rider_payout(payout_id: str):
-    """Query Paystack transfer verification to resolve a stuck or ambiguous processing payout."""
-    payout = db.session.query(RiderPayout).filter_by(id=payout_id).with_for_update().first()
+    """Query Paystack transfer verification OUTSIDE any DB lock to resolve stuck/ambiguous payouts."""
+    payout = db.session.get(RiderPayout, payout_id)
     if not payout:
         return jsonify({"error": "Payout request not found."}), 404
 
-    tx_data = verify_transfer(payout.reference)
+    reference = payout.reference
+    snapshot = payout.to_dict()
+    db.session.commit()  # Ensure no transaction/lock is held across HTTP
+
+    tx_data = verify_transfer(reference)
     if not tx_data:
         return jsonify({
             "error": "Unable to verify transfer with Paystack right now.",
-            "payout": payout.to_dict(),
+            "payout": snapshot,
         }), 502
 
-    _apply_transfer_outcome(payout, tx_data)
-    db.session.commit()
-    return jsonify({"payout": payout.to_dict()}), 200
+    locked = (
+        db.session.query(RiderPayout)
+        .filter_by(id=payout_id)
+        .populate_existing()
+        .with_for_update()
+        .first()
+    )
+    if not locked:
+        return jsonify({"error": "Payout request not found."}), 404
+
+    try:
+        _apply_transfer_outcome(locked, tx_data)
+        db.session.commit()
+    except RuntimeError as exc:
+        db.session.rollback()
+        return jsonify({"error": str(exc)}), 500
+    return jsonify({"payout": locked.to_dict()}), 200
 
 
 @admin_bp.get("/rider-wallet/reconcile")
@@ -1054,11 +1141,12 @@ def admin_reconcile_rider_wallets():
             })
 
     cutoff = datetime.now(timezone.utc) - timedelta(minutes=30)
-    stuck_payouts = [
-        p.to_dict()
-        for p in RiderPayout.query.filter_by(status="processing").all()
-        if p.created_at.replace(tzinfo=timezone.utc) <= cutoff
-    ]
+    stuck_payouts = []
+    for p in RiderPayout.query.filter_by(status="processing").all():
+        anchor = p.approved_at or p.created_at
+        if anchor.replace(tzinfo=timezone.utc) <= cutoff:
+            stuck_payouts.append(p.to_dict())
+
     return jsonify({
         "healthy": len(mismatches) == 0 and len(stuck_payouts) == 0,
         "mismatches": mismatches,
@@ -1068,7 +1156,7 @@ def admin_reconcile_rider_wallets():
 
 @admin_bp.post("/payments/reconcile-pending")
 def admin_reconcile_pending_payments():
-    """Option B sweep: verify all processing payouts and pending Paystack order payments."""
+    """Option B sweep: verify processing payouts and pending Paystack order payments without holding locks during HTTP."""
     cron_secret = os.getenv("RECONCILE_CRON_SECRET", "").strip()
     header_secret = (request.headers.get("X-Cron-Secret") or "").strip()
     if cron_secret and header_secret and secrets.compare_digest(cron_secret, header_secret):
@@ -1081,39 +1169,113 @@ def admin_reconcile_pending_payments():
         if not user or user.role != "admin":
             return jsonify({"error": "Admin access required."}), 403
 
+    payout_targets = [
+        (p.id, p.reference)
+        for p in RiderPayout.query.filter_by(status="processing")
+        .order_by(
+            RiderPayout.verified_at.asc().nullsfirst(),
+            RiderPayout.approved_at.asc().nullsfirst(),
+            RiderPayout.created_at.asc(),
+        )
+        .limit(50)
+        .all()
+    ]
+    order_targets = [
+        (o.id, o.payment_reference, o.total)
+        for o in Order.query.filter(
+            Order.payment_status.in_(("pending", "failed")),
+            Order.payment_reference.isnot(None),
+        )
+        .order_by(Order.created_at.desc())
+        .limit(100)
+        .all()
+    ]
+    db.session.commit()  # Release read transaction before external HTTP calls
+
     checked_payouts = 0
     resolved_payouts = 0
-    for payout in RiderPayout.query.filter_by(status="processing").limit(50).all():
+    for pid, reference in payout_targets:
         checked_payouts += 1
-        tx_data = verify_transfer(payout.reference)
+        tx_data = verify_transfer(reference)
+        locked = (
+            db.session.query(RiderPayout)
+            .filter_by(id=pid)
+            .populate_existing()
+            .with_for_update()
+            .first()
+        )
+        if not locked:
+            db.session.rollback()
+            continue
         if tx_data:
-            locked = db.session.query(RiderPayout).filter_by(id=payout.id).with_for_update().first()
-            if locked:
+            try:
                 before = locked.status
                 after = _apply_transfer_outcome(locked, tx_data)
                 if before != after:
                     resolved_payouts += 1
                 db.session.commit()
+            except RuntimeError:
+                db.session.rollback()
+        else:
+            # Rotate failed checks to the back of the queue so they don't starve newer payouts
+            locked.verified_at = datetime.now(timezone.utc)
+            db.session.commit()
 
     checked_orders = 0
     resolved_orders = 0
-    pending_orders = Order.query.filter(
-        Order.payment_status == "pending",
-        Order.payment_reference.isnot(None),
-    ).limit(50).all()
-    for order in pending_orders:
+    for oid, pay_ref, expected_total in order_targets:
         checked_orders += 1
-        tx_data = verify_transaction(order.payment_reference)
+        tx_data = verify_transaction(pay_ref)
         if tx_data:
             status = str(tx_data.get("status") or "").lower()
-            if status == "success" and tx_data.get("currency") == "NGN" and int(tx_data.get("amount") or 0) == order.total * 100:
-                order.payment_status = "paid"
+            locked_order = (
+                db.session.query(Order)
+                .filter_by(id=oid)
+                .populate_existing()
+                .with_for_update()
+                .first()
+            )
+            if not locked_order or locked_order.payment_status not in ("pending", "failed"):
+                db.session.rollback()
+                continue
+            valid_amount = (
+                status == "success"
+                and tx_data.get("currency") == "NGN"
+                and int(tx_data.get("amount") or 0) == expected_total * 100
+            )
+            if valid_amount and locked_order.status in ("Cancelled", "Expired"):
+                locked_order.payment_status = "needs_refund"
+                db.session.add(
+                    AuditLog(
+                        id=f"aud-{uuid.uuid4().hex[:10]}",
+                        admin_id="system:reconcile_sweep",
+                        action="order.late_payment_needs_refund",
+                        target_type="order",
+                        target_id=locked_order.id,
+                        details={
+                            "reference": pay_ref,
+                            "orderStatus": locked_order.status,
+                            "amount": expected_total,
+                            "source": "reconcile_sweep",
+                        },
+                    )
+                )
                 resolved_orders += 1
                 db.session.commit()
-            elif status == "failed":
-                order.payment_status = "failed"
+            elif valid_amount and locked_order.payment_status == "pending":
+                locked_order.payment_status = "paid"
                 resolved_orders += 1
                 db.session.commit()
+            elif valid_amount and locked_order.payment_status == "failed":
+                locked_order.payment_status = "needs_refund"
+                resolved_orders += 1
+                db.session.commit()
+            elif status == "failed" and locked_order.payment_status == "pending":
+                locked_order.payment_status = "failed"
+                resolved_orders += 1
+                db.session.commit()
+            else:
+                db.session.rollback()
 
     return jsonify({
         "checkedPayouts": checked_payouts,

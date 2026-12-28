@@ -5,6 +5,7 @@ from flask_jwt_extended import get_jwt_identity, jwt_required
 
 from app.extensions import db
 from app.models import (
+    AuditLog,
     CartItemModel,
     DeliveryAddress,
     DeliveryAssignment,
@@ -44,32 +45,55 @@ def calculate_nigeria_delivery_fee(state: str) -> int:
 
 
 def expire_stale_pending_orders(minutes: int = 30) -> int:
-    """Cancel unpaid non-COD orders older than `minutes` and restore variation stock."""
+    """Cancel unpaid non-COD orders older than `minutes` and restore variation stock safely."""
     cutoff = datetime.now(timezone.utc) - timedelta(minutes=minutes)
-    stale_orders = Order.query.filter(
-        Order.payment_method != "cod",
-        Order.payment_status == "pending",
-        Order.status == "Processing",
-        Order.created_at < cutoff,
-    ).all()
-
-    if not stale_orders:
+    stale_ids = [
+        row.id
+        for row in Order.query.filter(
+            Order.payment_method != "cod",
+            Order.payment_status == "pending",
+            Order.status == "Processing",
+            Order.created_at < cutoff,
+        ).all()
+    ]
+    if not stale_ids:
         return 0
 
-    for order in stale_orders:
+    expired_count = 0
+    for oid in stale_ids:
+        order = (
+            db.session.query(Order)
+            .filter_by(id=oid)
+            .populate_existing()
+            .with_for_update()
+            .first()
+        )
+        if (
+            not order
+            or order.payment_method == "cod"
+            or order.payment_status != "pending"
+            or order.status != "Processing"
+        ):
+            db.session.rollback()
+            continue
         order.status = "Cancelled"
         order.payment_status = "failed"
         for item in order.items:
             if item.variation_name:
-                variation = ProductVariation.query.filter_by(
-                    product_id=item.product_id, name=item.variation_name
-                ).first()
+                variation = (
+                    db.session.query(ProductVariation)
+                    .filter_by(product_id=item.product_id, name=item.variation_name)
+                    .populate_existing()
+                    .with_for_update()
+                    .first()
+                )
                 if variation:
                     variation.stock += item.quantity
                     variation.is_available = True
+        db.session.commit()
+        expired_count += 1
 
-    db.session.commit()
-    return len(stale_orders)
+    return expired_count
 
 
 @orders_bp.get("")
@@ -305,9 +329,15 @@ def create_order():
 @orders_bp.patch("/<order_id>/cancel")
 @jwt_required()
 def cancel_order(order_id: str):
-    """Cancel a Processing order and restore reserved variation stock."""
+    """Cancel a Processing order, restore reserved variation stock, and flag paid orders for refund."""
     user_id = get_jwt_identity()
-    order = Order.query.filter_by(id=order_id, user_id=user_id).first()
+    order = (
+        db.session.query(Order)
+        .filter_by(id=order_id, user_id=user_id)
+        .populate_existing()
+        .with_for_update()
+        .first()
+    )
     if not order:
         return jsonify({"error": "Order not found."}), 404
 
@@ -328,6 +358,21 @@ def cancel_order(order_id: str):
                 variation.is_available = variation.stock > 0
 
     order.status = "Cancelled"
+    if order.payment_status == "paid":
+        order.payment_status = "needs_refund"
+        db.session.add(
+            AuditLog(
+                id=f"aud-{uuid.uuid4().hex[:10]}",
+                admin_id=f"user:{user_id}",
+                action="order.cancelled_paid_needs_refund",
+                target_type="order",
+                target_id=order.id,
+                details={
+                    "reference": order.payment_reference,
+                    "amount": order.total,
+                },
+            )
+        )
     db.session.commit()
     return jsonify({"order": order.to_dict()}), 200
 

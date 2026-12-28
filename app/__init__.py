@@ -2,6 +2,7 @@ import os
 from dotenv import load_dotenv
 from flask import Flask, jsonify
 from sqlalchemy import text
+from werkzeug.middleware.proxy_fix import ProxyFix
 
 from app.config import config_by_name
 from app.extensions import cors, db, jwt, limiter, migrate
@@ -27,6 +28,7 @@ def create_app(config_name: str | None = None) -> Flask:
 
     env = config_name or os.getenv("FLASK_ENV", "development")
     app = Flask(__name__)
+    app.wsgi_app = ProxyFix(app.wsgi_app, x_for=1, x_proto=1, x_host=1)
     app.config.from_object(config_by_name.get(env, config_by_name["development"]))
 
     if env == "production":

@@ -1,6 +1,7 @@
 from datetime import datetime, timezone
 import hashlib
 import hmac
+import logging
 import os
 import time
 import uuid
@@ -10,8 +11,9 @@ from flask_jwt_extended import get_jwt_identity, jwt_required
 from sqlalchemy.exc import IntegrityError
 
 from app.extensions import db, limiter
-from app.models import Order, PaymentWebhookEvent, RiderPayout, RiderProfile, RiderTransaction, User
+from app.models import AuditLog, Order, PaymentWebhookEvent, RiderPayout, RiderProfile, RiderTransaction, User
 
+logger = logging.getLogger(__name__)
 payments_bp = Blueprint("payments", __name__)
 
 PAYSTACK_INIT_URL = "https://api.paystack.co/transaction/initialize"
@@ -43,6 +45,10 @@ def initialize_payment():
 
     if order.payment_status == "paid":
         return jsonify({"error": "This order has already been paid."}), 400
+    if order.status != "Processing" or order.payment_status != "pending":
+        return jsonify({
+            "error": f"Cannot initialize payment for order in status '{order.status}' (payment: '{order.payment_status}')."
+        }), 400
 
     secret_key = os.getenv("PAYSTACK_SECRET_KEY", "").strip()
     if not secret_key:
@@ -77,7 +83,7 @@ def initialize_payment():
     try:
         resp = requests.post(PAYSTACK_INIT_URL, json=payload, headers=headers, timeout=10)
         res_data = resp.json()
-    except requests.RequestException:
+    except (requests.RequestException, ValueError):
         return jsonify({"error": "Unable to reach Paystack. Please try again."}), 502
 
     if not resp.ok or not res_data.get("status"):
@@ -110,6 +116,13 @@ def verify_payment(reference: str):
 
     if order.payment_status == "paid":
         return jsonify({"verified": True, "order": order.to_dict()}), 200
+    if order.payment_status == "needs_refund":
+        return jsonify({"verified": False, "needsRefund": True, "order": order.to_dict()}), 200
+
+    order_id = order.id
+    expected_total = order.total
+    snapshot = order.to_dict()
+    db.session.commit()  # Release read transaction before external HTTP call
 
     secret_key = os.getenv("PAYSTACK_SECRET_KEY", "").strip()
     if not secret_key:
@@ -119,7 +132,7 @@ def verify_payment(reference: str):
     try:
         resp = requests.get(f"{PAYSTACK_VERIFY_URL}/{reference}", headers=headers, timeout=10)
         res_data = resp.json()
-    except requests.RequestException:
+    except (requests.RequestException, ValueError):
         return jsonify({"error": "Unable to verify payment with Paystack."}), 502
 
     tx = res_data.get("data") or {}
@@ -128,19 +141,59 @@ def verify_payment(reference: str):
         and res_data.get("status") is True
         and tx.get("status") == "success"
         and tx.get("currency") == "NGN"
-        and int(tx.get("amount") or 0) == order.total * 100
+        and int(tx.get("amount") or 0) == expected_total * 100
     )
 
     if not is_paid:
         return jsonify({
             "verified": False,
             "error": "Payment was not completed or amount did not match.",
-            "order": order.to_dict(),
+            "order": snapshot,
         }), 402
 
-    order.payment_status = "paid"
+    locked_order = (
+        db.session.query(Order)
+        .filter_by(id=order_id, user_id=user_id)
+        .populate_existing()
+        .with_for_update()
+        .first()
+    )
+    if not locked_order:
+        return jsonify({"error": "Order not found for this payment reference."}), 404
+
+    if locked_order.payment_status == "paid":
+        db.session.commit()
+        return jsonify({"verified": True, "order": locked_order.to_dict()}), 200
+    if locked_order.payment_status == "needs_refund":
+        db.session.commit()
+        return jsonify({"verified": False, "needsRefund": True, "order": locked_order.to_dict()}), 200
+    if locked_order.status in ("Cancelled", "Expired") or locked_order.payment_status == "failed":
+        locked_order.payment_status = "needs_refund"
+        db.session.add(
+            AuditLog(
+                id=f"aud-{uuid.uuid4().hex[:10]}",
+                admin_id="system:paystack_verify",
+                action="order.late_payment_needs_refund",
+                target_type="order",
+                target_id=locked_order.id,
+                details={
+                    "reference": reference,
+                    "orderStatus": locked_order.status,
+                    "amount": locked_order.total,
+                    "source": "verify_payment",
+                },
+            )
+        )
+        db.session.commit()
+        return jsonify({
+            "verified": False,
+            "needsRefund": True,
+            "order": locked_order.to_dict(),
+        }), 200
+
+    locked_order.payment_status = "paid"
     db.session.commit()
-    return jsonify({"verified": True, "order": order.to_dict()}), 200
+    return jsonify({"verified": True, "order": locked_order.to_dict()}), 200
 
 
 @payments_bp.post("/webhook")
@@ -197,20 +250,55 @@ def paystack_webhook():
         return jsonify({"received": True, "duplicate": True}), 200
 
     if event_name == "charge.success":
-        order = Order.query.filter_by(payment_reference=reference).first()
-        if order and order.payment_status != "paid":
-            if (
-                tx_data.get("currency") == "NGN"
-                and int(tx_data.get("amount") or 0) == order.total * 100
-            ):
-                order.payment_status = "paid"
-        else:
-            webhook_log.status = "ignored"
-        db.session.commit()
+        order = (
+            db.session.query(Order)
+            .filter_by(payment_reference=reference)
+            .populate_existing()
+            .with_for_update()
+            .first()
+        )
+        valid_amount = (
+            order
+            and tx_data.get("currency") == "NGN"
+            and int(tx_data.get("amount") or 0) == order.total * 100
+        )
+        if valid_amount and order.payment_status == "pending" and order.status not in ("Cancelled", "Expired"):
+            order.payment_status = "paid"
+            db.session.commit()
+            return jsonify({"received": True}), 200
+        if valid_amount and (
+            order.status in ("Cancelled", "Expired") or order.payment_status == "failed"
+        ):
+            order.payment_status = "needs_refund"
+            db.session.add(
+                AuditLog(
+                    id=f"aud-{uuid.uuid4().hex[:10]}",
+                    admin_id="system:paystack_webhook",
+                    action="order.late_payment_needs_refund",
+                    target_type="order",
+                    target_id=order.id,
+                    details={
+                        "reference": reference,
+                        "orderStatus": order.status,
+                        "amount": order.total,
+                    },
+                )
+            )
+            logger.warning(
+                "Late Paystack charge.success on %s order %s (ref=%s); flagged needs_refund.",
+                order.status,
+                order.id,
+                reference,
+            )
+            db.session.commit()
+            return jsonify({"received": True, "needsRefund": True}), 200
+        db.session.rollback()
+        return jsonify({"received": True, "ignored": True}), 200
     elif event_name == "transfer.success" and reference:
         payout = (
             db.session.query(RiderPayout)
             .filter_by(reference=reference)
+            .populate_existing()
             .with_for_update()
             .first()
         )
@@ -224,18 +312,49 @@ def paystack_webhook():
             ).first()
             if rtx:
                 rtx.status = "completed"
-        else:
-            webhook_log.status = "ignored"
-        db.session.commit()
+            db.session.commit()
+            return jsonify({"received": True}), 200
+        if payout and payout.status in ("failed", "reversed", "rejected"):
+            db.session.add(
+                AuditLog(
+                    id=f"aud-{uuid.uuid4().hex[:10]}",
+                    admin_id="system:paystack_webhook",
+                    action="rider.payout_conflict_double_pay_risk",
+                    target_type="rider_payout",
+                    target_id=payout.id,
+                    details={
+                        "reference": reference,
+                        "localStatus": payout.status,
+                        "providerEvent": event_name,
+                        "amount": payout.amount,
+                    },
+                )
+            )
+            logger.critical(
+                "CONFLICT: transfer.success received for already %s payout %s (ref=%s). Possible double pay!",
+                payout.status,
+                payout.id,
+                reference,
+            )
+            db.session.commit()
+            return jsonify({"received": True, "conflict": True}), 200
+        db.session.rollback()
+        return jsonify({"received": True, "ignored": True}), 200
     elif event_name in ("transfer.failed", "transfer.reversed") and reference:
         payout = (
             db.session.query(RiderPayout)
             .filter_by(reference=reference)
+            .populate_existing()
             .with_for_update()
             .first()
         )
-        if payout and payout.status == "processing":
-            payout.status = "reversed" if event_name == "transfer.reversed" else "failed"
+        target_status = "reversed" if event_name == "transfer.reversed" else "failed"
+        can_transition = payout and (
+            payout.status == "processing"
+            or (payout.status == "success" and target_status == "reversed")
+        )
+        if can_transition:
+            payout.status = target_status
             payout.provider_status = str(tx_data.get("status") or payout.status)[:40]
             payout.verified_at = now
             payout.processed_at = now
@@ -251,13 +370,18 @@ def paystack_webhook():
             ).first()
             if rtx:
                 rtx.status = "failed"
-            profile = (
-                db.session.query(RiderProfile)
-                .filter_by(user_id=payout.rider_id)
-                .with_for_update()
-                .first()
-            )
-            if profile:
+            rev_ref = f"REV-{payout.reference}"
+            if not RiderTransaction.query.filter_by(reference=rev_ref).first():
+                profile = (
+                    db.session.query(RiderProfile)
+                    .filter_by(user_id=payout.rider_id)
+                    .populate_existing()
+                    .with_for_update()
+                    .first()
+                )
+                if not profile:
+                    db.session.rollback()
+                    return jsonify({"error": "Rider profile missing for payout refund."}), 500
                 profile.wallet_balance += payout.amount
                 db.session.add(
                     RiderTransaction(
@@ -268,15 +392,14 @@ def paystack_webhook():
                         currency="NGN",
                         balance_after=profile.wallet_balance,
                         title=f"Reversed withdrawal {payout.reference}",
-                        reference=f"REV-{payout.reference}",
+                        reference=rev_ref,
                         status="completed",
                     )
                 )
-        else:
-            webhook_log.status = "ignored"
-        db.session.commit()
-    else:
-        webhook_log.status = "ignored"
-        db.session.commit()
+            db.session.commit()
+            return jsonify({"received": True}), 200
+        db.session.rollback()
+        return jsonify({"received": True, "ignored": True}), 200
 
-    return jsonify({"received": True}), 200
+    db.session.rollback()
+    return jsonify({"received": True, "ignored": True}), 200
