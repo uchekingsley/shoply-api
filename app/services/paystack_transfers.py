@@ -106,6 +106,10 @@ def create_transfer_recipient(
         raise RuntimeError("Unable to reach Paystack for transfer recipient.") from exc
 
 
+class PaystackRejected(Exception):
+    """Raised ONLY when Paystack definitively rejects a transfer (HTTP 4xx, never sent)."""
+
+
 def initiate_transfer(
     *,
     amount_ngn: int,
@@ -132,16 +136,36 @@ def initiate_transfer(
             },
             timeout=12,
         )
-        data = resp.json() if resp.content else {}
-        if not resp.ok or not data.get("status"):
-            raise ValueError(data.get("message") or "Paystack transfer could not be initiated.")
-        tx_data = data.get("data") or {}
-        return {
-            "transferCode": tx_data.get("transfer_code"),
-            "status": "processing",
-        }
     except requests.RequestException as exc:
         raise RuntimeError("Unable to reach Paystack for payout.") from exc
+
+    try:
+        data = resp.json() if resp.content else {}
+    except ValueError as exc:
+        raise RuntimeError("Malformed JSON response from Paystack transfer API.") from exc
+
+    if not isinstance(data, dict):
+        raise RuntimeError("Unexpected response shape from Paystack transfer API.")
+
+    if resp.status_code >= 500:
+        raise RuntimeError(data.get("message") or "Paystack server error; outcome unknown.")
+
+    if resp.status_code in (400, 401, 403, 422) or (resp.ok and data.get("status") is False):
+        msg = str(data.get("message") or "Paystack transfer could not be initiated.")
+        lower_msg = msg.lower()
+        # A duplicate reference means Paystack may already have accepted the transfer!
+        if "duplicate" in lower_msg or "already" in lower_msg or "exists" in lower_msg:
+            raise RuntimeError(msg)
+        raise PaystackRejected(msg)
+
+    if not resp.ok or not data.get("status"):
+        raise RuntimeError(data.get("message") or "Ambiguous response from Paystack transfer API.")
+
+    tx_data = data.get("data") or {}
+    return {
+        "transferCode": tx_data.get("transfer_code"),
+        "status": str(tx_data.get("status") or "processing").lower(),
+    }
 
 
 def calculate_paystack_transfer_fee(amount_ngn: int) -> int:

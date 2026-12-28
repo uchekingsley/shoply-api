@@ -344,3 +344,122 @@ def test_duplicate_earning_blocked_by_db_constraint(ctx):
     with pytest.raises(IntegrityError):
         db.session.commit()
     db.session.rollback()
+
+
+def test_malformed_json_value_error_does_not_auto_refund(ctx):
+    c = ctx["client"]
+    r_ok = c.post(
+        "/api/rider/withdrawals",
+        json={"amount": 2500, "bankAccountId": ctx["bank_id"]},
+        headers={**ctx["rider_headers"], "Idempotency-Key": "idk-badjson"},
+    )
+    pid = r_ok.get_json()["payout"]["id"]
+
+    # Previously any ValueError triggered an unsafe auto-refund!
+    with patch("app.features.admin.routes.initiate_transfer", side_effect=ValueError("bad json")):
+        r_app = c.post(f"/api/admin/rider-payouts/{pid}/approve", headers=ctx["admin_headers"])
+        assert r_app.status_code == 202
+        assert r_app.get_json()["payout"]["status"] == "processing"
+
+    w = c.get("/api/rider/wallet", headers=ctx["rider_headers"]).get_json()
+    assert w["availableBalance"] == 57500
+    assert w["reservedFunds"] == 2500
+
+
+def test_paystack_rejected_refunds_atomically(ctx):
+    from app.services.paystack_transfers import PaystackRejected
+
+    c = ctx["client"]
+    r_ok = c.post(
+        "/api/rider/withdrawals",
+        json={"amount": 2500, "bankAccountId": ctx["bank_id"]},
+        headers={**ctx["rider_headers"], "Idempotency-Key": "idk-rej-4xx"},
+    )
+    pid = r_ok.get_json()["payout"]["id"]
+
+    with patch(
+        "app.features.admin.routes.initiate_transfer",
+        side_effect=PaystackRejected("Invalid recipient"),
+    ):
+        r_app = c.post(f"/api/admin/rider-payouts/{pid}/approve", headers=ctx["admin_headers"])
+        assert r_app.status_code == 400
+        assert r_app.get_json()["payout"]["status"] == "failed"
+
+    w = c.get("/api/rider/wallet", headers=ctx["rider_headers"]).get_json()
+    assert w["availableBalance"] == 60000
+    assert w["reservedFunds"] == 0
+
+
+def test_success_then_reversed_webhook_refunds_once(ctx, monkeypatch):
+    monkeypatch.setenv("PAYSTACK_SECRET_KEY", "sk_test_rev_secret")
+    c = ctx["client"]
+    r_ok = c.post(
+        "/api/rider/withdrawals",
+        json={"amount": 4000, "bankAccountId": ctx["bank_id"]},
+        headers={**ctx["rider_headers"], "Idempotency-Key": "idk-succ-rev"},
+    )
+    payout = r_ok.get_json()["payout"]
+    with patch("app.features.admin.routes.initiate_transfer") as mock_transfer:
+        mock_transfer.return_value = {"transferCode": "TRF_SR", "status": "processing"}
+        c.post(f"/api/admin/rider-payouts/{payout['id']}/approve", headers=ctx["admin_headers"])
+
+    def send_wh(ev_name, status):
+        body = json.dumps({
+            "event": ev_name,
+            "data": {"id": 500, "reference": payout["reference"], "status": status},
+        }).encode("utf-8")
+        sig = hmac.new(b"sk_test_rev_secret", body, hashlib.sha512).hexdigest()
+        return c.post(
+            "/api/payments/webhook",
+            data=body,
+            headers={"Content-Type": "application/json", "x-paystack-signature": sig},
+        )
+
+    assert send_wh("transfer.success", "success").status_code == 200
+    assert c.get("/api/rider/wallet", headers=ctx["rider_headers"]).get_json()["availableBalance"] == 56000
+
+    # Reversal after success MUST refund once
+    assert send_wh("transfer.reversed", "reversed").status_code == 200
+    assert c.get("/api/rider/wallet", headers=ctx["rider_headers"]).get_json()["availableBalance"] == 60000
+
+    # Duplicate reversal must NOT double-refund
+    r_dup = send_wh("transfer.reversed", "reversed")
+    assert r_dup.status_code == 200
+    assert r_dup.get_json()["duplicate"] is True
+    assert c.get("/api/rider/wallet", headers=ctx["rider_headers"]).get_json()["availableBalance"] == 60000
+
+
+def test_drift_blocks_payout_approval(ctx):
+    c = ctx["client"]
+    r_ok = c.post(
+        "/api/rider/withdrawals",
+        json={"amount": 1000, "bankAccountId": ctx["bank_id"]},
+        headers={**ctx["rider_headers"], "Idempotency-Key": "idk-drift"},
+    )
+    pid = r_ok.get_json()["payout"]["id"]
+
+    # Tamper with cached wallet_balance directly to simulate drift
+    profile = RiderProfile.query.filter_by(user_id=ctx["rider_id"]).first()
+    profile.wallet_balance += 99999
+    db.session.commit()
+
+    r_app = c.post(f"/api/admin/rider-payouts/{pid}/approve", headers=ctx["admin_headers"])
+    assert r_app.status_code == 409
+
+
+def test_ignored_webhook_not_saved_as_seen(ctx, monkeypatch):
+    monkeypatch.setenv("PAYSTACK_SECRET_KEY", "sk_test_ign_secret")
+    c = ctx["client"]
+    body = json.dumps({
+        "event": "transfer.success",
+        "data": {"id": 777, "reference": "WD-MISSING-REF", "status": "success"},
+    }).encode("utf-8")
+    sig = hmac.new(b"sk_test_ign_secret", body, hashlib.sha512).hexdigest()
+    r = c.post(
+        "/api/payments/webhook",
+        data=body,
+        headers={"Content-Type": "application/json", "x-paystack-signature": sig},
+    )
+    assert r.status_code == 200
+    assert r.get_json()["ignored"] is True
+    assert PaymentWebhookEvent.query.filter_by(reference="WD-MISSING-REF").count() == 0

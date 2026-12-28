@@ -197,20 +197,28 @@ def paystack_webhook():
         return jsonify({"received": True, "duplicate": True}), 200
 
     if event_name == "charge.success":
-        order = Order.query.filter_by(payment_reference=reference).first()
-        if order and order.payment_status != "paid":
+        order = (
+            db.session.query(Order)
+            .filter_by(payment_reference=reference)
+            .populate_existing()
+            .with_for_update()
+            .first()
+        )
+        if order and order.payment_status == "pending" and order.status not in ("Cancelled", "Expired"):
             if (
                 tx_data.get("currency") == "NGN"
                 and int(tx_data.get("amount") or 0) == order.total * 100
             ):
                 order.payment_status = "paid"
-        else:
-            webhook_log.status = "ignored"
-        db.session.commit()
+                db.session.commit()
+                return jsonify({"received": True}), 200
+        db.session.rollback()
+        return jsonify({"received": True, "ignored": True}), 200
     elif event_name == "transfer.success" and reference:
         payout = (
             db.session.query(RiderPayout)
             .filter_by(reference=reference)
+            .populate_existing()
             .with_for_update()
             .first()
         )
@@ -224,18 +232,25 @@ def paystack_webhook():
             ).first()
             if rtx:
                 rtx.status = "completed"
-        else:
-            webhook_log.status = "ignored"
-        db.session.commit()
+            db.session.commit()
+            return jsonify({"received": True}), 200
+        db.session.rollback()
+        return jsonify({"received": True, "ignored": True}), 200
     elif event_name in ("transfer.failed", "transfer.reversed") and reference:
         payout = (
             db.session.query(RiderPayout)
             .filter_by(reference=reference)
+            .populate_existing()
             .with_for_update()
             .first()
         )
-        if payout and payout.status == "processing":
-            payout.status = "reversed" if event_name == "transfer.reversed" else "failed"
+        target_status = "reversed" if event_name == "transfer.reversed" else "failed"
+        can_transition = payout and (
+            payout.status == "processing"
+            or (payout.status == "success" and target_status == "reversed")
+        )
+        if can_transition:
+            payout.status = target_status
             payout.provider_status = str(tx_data.get("status") or payout.status)[:40]
             payout.verified_at = now
             payout.processed_at = now
@@ -251,13 +266,18 @@ def paystack_webhook():
             ).first()
             if rtx:
                 rtx.status = "failed"
-            profile = (
-                db.session.query(RiderProfile)
-                .filter_by(user_id=payout.rider_id)
-                .with_for_update()
-                .first()
-            )
-            if profile:
+            rev_ref = f"REV-{payout.reference}"
+            if not RiderTransaction.query.filter_by(reference=rev_ref).first():
+                profile = (
+                    db.session.query(RiderProfile)
+                    .filter_by(user_id=payout.rider_id)
+                    .populate_existing()
+                    .with_for_update()
+                    .first()
+                )
+                if not profile:
+                    db.session.rollback()
+                    return jsonify({"error": "Rider profile missing for payout refund."}), 500
                 profile.wallet_balance += payout.amount
                 db.session.add(
                     RiderTransaction(
@@ -268,15 +288,14 @@ def paystack_webhook():
                         currency="NGN",
                         balance_after=profile.wallet_balance,
                         title=f"Reversed withdrawal {payout.reference}",
-                        reference=f"REV-{payout.reference}",
+                        reference=rev_ref,
                         status="completed",
                     )
                 )
-        else:
-            webhook_log.status = "ignored"
-        db.session.commit()
-    else:
-        webhook_log.status = "ignored"
-        db.session.commit()
+            db.session.commit()
+            return jsonify({"received": True}), 200
+        db.session.rollback()
+        return jsonify({"received": True, "ignored": True}), 200
 
-    return jsonify({"received": True}), 200
+    db.session.rollback()
+    return jsonify({"received": True, "ignored": True}), 200
