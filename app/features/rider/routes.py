@@ -803,16 +803,18 @@ def add_rider_bank():
     if len(account_number) != 10 or not account_number.isdigit():
         return jsonify({"error": "Account number must be 10 digits."}), 400
 
-    # Fail closed in production or when RESEND_API_KEY is configured / OTP requested
-    has_active_otp = (
-        BankChangeOtp.query.filter_by(rider_id=user_id, action="add_bank", used_at=None).first()
-        is not None
-    )
-    is_prod = os.getenv("FLASK_ENV", "").strip().lower() == "production"
-    if is_prod or os.getenv("RESEND_API_KEY", "").strip() or has_active_otp or otp_code:
-        ok, err_msg = _verify_bank_change_otp(user_id, "add_bank", otp_code)
-        if not ok:
-            return jsonify({"error": err_msg}), 400
+    # OTP is only required when updating/adding another payout bank, not for initial setup
+    has_existing = RiderBankAccount.query.filter_by(rider_id=user_id).first() is not None
+    if has_existing:
+        has_active_otp = (
+            BankChangeOtp.query.filter_by(rider_id=user_id, action="add_bank", used_at=None).first()
+            is not None
+        )
+        is_prod = os.getenv("FLASK_ENV", "").strip().lower() == "production"
+        if is_prod or os.getenv("RESEND_API_KEY", "").strip() or has_active_otp or otp_code:
+            ok, err_msg = _verify_bank_change_otp(user_id, "add_bank", otp_code)
+            if not ok:
+                return jsonify({"error": err_msg}), 400
 
     paystack_live = bool(os.getenv("PAYSTACK_SECRET_KEY", "").strip())
     try:
@@ -832,7 +834,6 @@ def add_rider_bank():
     except RuntimeError as exc:
         return jsonify({"error": str(exc)}), 502
 
-    has_existing = RiderBankAccount.query.filter_by(rider_id=user_id).first() is not None
     account = RiderBankAccount(
         id=f"bnk-{uuid.uuid4().hex[:8]}",
         rider_id=user_id,
