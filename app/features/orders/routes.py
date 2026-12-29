@@ -163,6 +163,25 @@ def get_order_tracking(order_id: str):
     rider_profile = RiderProfile.query.filter_by(user_id=assignment.rider_id).first()
     show_pin = assignment.status in ("assigned", "accepted", "picked_up", "in_transit")
 
+    # Privacy-safe multi-stop count: expose ONLY how many stops are ahead (no other customer info)
+    stops_ahead = 0
+    active_stops_count = 0
+    if show_pin:
+        active_for_rider = (
+            DeliveryAssignment.query.filter(
+                DeliveryAssignment.rider_id == assignment.rider_id,
+                DeliveryAssignment.status.in_(("assigned", "accepted", "picked_up", "in_transit")),
+            )
+            .all()
+        )
+        priority = {"in_transit": 0, "picked_up": 1, "accepted": 2, "assigned": 3}
+        active_for_rider.sort(key=lambda d: (priority.get(d.status, 9), d.assigned_at))
+        active_stops_count = len(active_for_rider)
+        for idx, d in enumerate(active_for_rider):
+            if d.id == assignment.id:
+                stops_ahead = idx
+                break
+
     return jsonify({
         "orderId": order.id,
         "orderStatus": order.status,
@@ -171,6 +190,8 @@ def get_order_tracking(order_id: str):
             "id": assignment.id,
             "status": assignment.status,
             "deliveryPin": assignment.delivery_pin if show_pin else None,
+            "stopsAhead": stops_ahead,
+            "activeStopsCount": active_stops_count,
             "assignedAt": assignment.assigned_at.isoformat(),
             "deliveredAt": (
                 assignment.delivered_at.isoformat() if assignment.delivered_at else None
